@@ -1,8 +1,8 @@
-//! 把高亮窗口叠在目标窗口正上方，并留在目标所在的空间。
+//! Stack the highlight immediately above the target window, on the target's Space.
 
 use crate::attach::Highlight;
 
-/// 目标窗口若在当前空间上，返回跟着它移动后的高亮位置。
+/// If the target is on the current Space, return the highlight after following its move.
 pub fn follow(highlight: Highlight) -> Option<Highlight> {
     #[cfg(target_os = "macos")]
     {
@@ -22,7 +22,7 @@ pub fn follow(highlight: Highlight) -> Option<Highlight> {
     }
 }
 
-/// 把已经显示的高亮窗口叠回目标窗口上面。
+/// Restack a visible highlight immediately above the target window.
 pub fn restack(highlight: Highlight) {
     #[cfg(target_os = "macos")]
     {
@@ -42,7 +42,7 @@ pub fn restack(highlight: Highlight) {
     }
 }
 
-/// 高亮关掉后丢掉记下的窗口编号。
+/// Drop cached window ids after the highlight is closed.
 pub fn reset() {
     #[cfg(target_os = "macos")]
     {
@@ -198,7 +198,7 @@ mod macos {
             set_target_id(Some(window.id));
             return Some(window);
         }
-        // 窗口刚移动时 attach 里的 bounds 可能还没更新，这时沿用已确认的窗口编号。
+        // Attach bounds can lag a move; keep the previously confirmed window id.
         let id = target_id()?;
         windows.iter().find(|window| {
             window.id == id
@@ -546,7 +546,8 @@ mod linux {
                 return Some(window);
             }
         }
-        // GTK 4 不报告窗口的屏幕位置，附着得到的外框原点是 0，只能按尺寸认窗口。
+        // GTK 4 does not report a window's screen position, so attach bounds
+        // start at the origin. Match the target by size.
         let window = windows.iter().rev().find(|window| {
             window.pid != our_pid && crate::stack::same_size(window.bounds, highlight.target)
         })?;

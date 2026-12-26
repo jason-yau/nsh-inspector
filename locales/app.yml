@@ -1,0 +1,221 @@
+_version: 2
+
+status.idle:
+  en: "Select an attached development session, or open an inspectable window for a Rust app."
+  zh-CN: "选择一个已附着的开发会话，或为 Rust 应用打开检查窗口。"
+  zh: "选择一个已附着的开发会话，或为 Rust 应用打开检查窗口。"
+
+refresh_sessions:
+  en: "Refresh sessions"
+  zh-CN: "刷新会话"
+  zh: "刷新会话"
+
+refresh_tree:
+  en: "Refresh tree"
+  zh-CN: "刷新树"
+  zh: "刷新树"
+
+pause_refresh:
+  en: "Pause refresh"
+  zh-CN: "暂停刷新"
+  zh: "暂停刷新"
+
+resume_refresh:
+  en: "Resume refresh"
+  zh-CN: "继续刷新"
+  zh: "继续刷新"
+
+target_placeholder:
+  en: "App directory with nsh.json"
+  zh-CN: "应用目录，里面要有 nsh.json"
+  zh: "应用目录，里面要有 nsh.json"
+
+open_inspectable:
+  en: "Open inspectable window"
+  zh-CN: "打开检查窗口"
+  zh: "打开检查窗口"
+
+sessions_found:
+  en: "Found %{count} attachable session(s)"
+  zh-CN: "找到 %{count} 个可附着会话"
+  zh: "找到 %{count} 个可附着会话"
+
+tree_heading:
+  en: "Control tree  %{count} nodes"
+  zh-CN: "控件树  %{count} 个节点"
+  zh: "控件树  %{count} 个节点"
+
+properties:
+  en: "Properties"
+  zh-CN: "属性"
+  zh: "属性"
+
+pick_node:
+  en: "Select a node on the left to inspect layout, styles, and text."
+  zh-CN: "在左侧选一个节点，查看布局、样式和文本。"
+  zh: "在左侧选一个节点，查看布局、样式和文本。"
+
+loading_style:
+  en: "Reading this node's styles…"
+  zh-CN: "正在读取该节点的样式…"
+  zh: "正在读取该节点的样式…"
+
+node:
+  en: "Node"
+  zh-CN: "节点"
+  zh: "节点"
+
+none:
+  en: "(none)"
+  zh-CN: "（无）"
+  zh: "（无）"
+
+state:
+  en: "State"
+  zh-CN: "状态"
+  zh: "状态"
+
+read_failed:
+  en: "Read failed"
+  zh-CN: "读取失败"
+  zh: "读取失败"
+
+attaching:
+  en: "Attaching to :%{port}…"
+  zh-CN: "正在附着 :%{port} …"
+  zh: "正在附着 :%{port} …"
+
+opening_inspectable:
+  en: "Opening an inspectable window…"
+  zh-CN: "正在打开可检查窗口…"
+  zh: "正在打开可检查窗口…"
+
+not_attached:
+  en: "Not attached to a session"
+  zh-CN: "还没有附着到会话"
+  zh: "还没有附着到会话"
+
+lock_failed:
+  en: "Failed to lock the session"
+  zh-CN: "会话锁定失败"
+  zh: "会话锁定失败"
+
+read_nodes:
+  en: "Read %{count} nodes from %{host}"
+  zh-CN: "已读取 %{host} 的 %{count} 个节点"
+  zh: "已读取 %{host} 的 %{count} 个节点"
+
+session:
+  en: "Session"
+  zh-CN: "会话"
+  zh: "会话"
+
+language:
+  en: "Language"
+  zh-CN: "语言"
+  zh: "语言"
+
+lang.en:
+  en: "English"
+  zh-CN: "English"
+  zh: "English"
+
+lang.zh:
+  en: "中文"
+  zh-CN: "中文"
+  zh: "中文"
+
+error.missing_dir:
+  en: "Cannot find app directory %{path}: %{error}"
+  zh-CN: "找不到应用目录 %{path}：%{error}"
+  zh: "找不到应用目录 %{path}：%{error}"
+
+error.no_nsh_json:
+  en: "%{path} has no nsh.json"
+  zh-CN: "%{path} 里没有 nsh.json"
+  zh: "%{path} 里没有 nsh.json"
+
+error.tsx_app:
+  en: "This directory is a TSX app. Run nsh run there first, then attach here."
+  zh-CN: "这个目录是 TSX 应用。请先在该目录运行 nsh run，再回到这里附着。"
+  zh: "这个目录是 TSX 应用。请先在该目录运行 nsh run，再回到这里附着。"
+
+error.dev_server:
+  en: "Cannot start the inspect development server: %{error}"
+  zh-CN: "无法启动检查用开发服务器：%{error}"
+  zh: "无法启动检查用开发服务器：%{error}"
+
+error.spawn_host:
+  en: "Cannot start development host %{path}: %{error}"
+  zh-CN: "无法启动开发宿主 %{path}：%{error}"
+  zh: "无法启动开发宿主 %{path}：%{error}"
+
+error.host_exited:
+  en: "The development host exited before connecting: %{status}"
+  zh-CN: "开发宿主在连上之前退出了：%{status}"
+  zh: "开发宿主在连上之前退出了：%{status}"
+
+error.host_timeout:
+  en: "The development host did not connect within 45 seconds"
+  zh-CN: "开发宿主没有在 45 秒内连上检查服务器"
+  zh: "开发宿主没有在 45 秒内连上检查服务器"
+
+error.no_workspace:
+  en: "The app has not generated a .nsh/rust workspace. Run nsh run in that directory once."
+  zh-CN: "应用还没有生成 .nsh/rust 工作区，请先在该目录运行一次 nsh run"
+  zh: "应用还没有生成 .nsh/rust 工作区，请先在该目录运行一次 nsh run"
+
+error.no_host_package:
+  en: "Cannot find the %{kind} package name"
+  zh-CN: "找不到 %{kind} 包名"
+  zh: "找不到 %{kind} 包名"
+
+error.path_not_utf8:
+  en: "Path is not UTF-8"
+  zh-CN: "路径不是 UTF-8"
+  zh: "路径不是 UTF-8"
+
+error.build_host:
+  en: "Cannot build the development host: %{error}"
+  zh-CN: "无法构建开发宿主：%{error}"
+  zh: "无法构建开发宿主：%{error}"
+
+error.build_failed:
+  en: "Failed to build %{kind}"
+  zh-CN: "构建 %{kind} 失败"
+  zh: "构建 %{kind} 失败"
+
+error.host_missing:
+  en: "Build finished, but the %{kind} executable is still missing"
+  zh-CN: "构建完成，但仍找不到 %{kind} 可执行文件"
+  zh: "构建完成，但仍找不到 %{kind} 可执行文件"
+
+error.token:
+  en: "Cannot generate an attach token: %{error}"
+  zh-CN: "无法生成附着令牌：%{error}"
+  zh: "无法生成附着令牌：%{error}"
+
+error.no_host_window:
+  en: "The session started, but no host window has connected yet"
+  zh-CN: "会话已启动，但还没有宿主窗口连上来"
+  zh: "会话已启动，但还没有宿主窗口连上来"
+
+error.hosts_no_steps:
+  en: "Connected hosts do not accept inspect steps: %{hosts}"
+  zh-CN: "已连接的宿主都不接受检查步骤：%{hosts}"
+  zh: "已连接的宿主都不接受检查步骤：%{hosts}"
+
+error.host_not_ready:
+  en: "The host connected, but the UI is not ready: %{error}"
+  zh-CN: "宿主已连接，但界面还没准备好：%{error}"
+  zh: "宿主已连接，但界面还没准备好：%{error}"
+
+error.layout_tree:
+  en: "Cannot parse the control tree: %{error}"
+  zh-CN: "控件树格式无法解析：%{error}"
+  zh: "控件树格式无法解析：%{error}"
+
+error.bad_value:
+  en: "Cannot parse the returned value: %{error}"
+  zh-CN: "返回值无法解析：%{error}"
+  zh: "返回值无法解析：%{error}"

@@ -1,7 +1,9 @@
-//! 独立的 NSH 控件树检查器：附着开发会话，显示树和选中节点的样式。
+//! Standalone NSH inspector: attach to a development session and show the
+//! control tree plus the selected node's styles.
 
 mod attach;
 mod host;
+mod i18n;
 mod stack;
 
 use std::{
@@ -53,7 +55,7 @@ impl Model {
             sessions: signal(list_sessions()),
             selected_session: signal(None),
             target: signal(default_target().display().to_string()),
-            status: signal("选择一个已附着的开发会话，或为 Rust 应用打开检查窗口。".to_owned()),
+            status: signal(i18n::encode("status.idle", &[])),
             host_name: signal(String::new()),
             rows: signal(Vec::new()),
             selected_node: signal(None),
@@ -169,7 +171,8 @@ fn hide_highlight(model: &Model) {
 }
 
 fn present_highlight(model: &Model, window: &WindowRef) {
-    // `show` 在检查器不在前台时会把窗口抬到最前；只在窗口还没真正显示时调用。
+    // `show` raises the window even when the inspector is in the background.
+    // Call it only when the overlay is not actually visible.
     let state = window.state();
     if state.as_ref().is_some_and(|state| state.visible) {
         *model.highlight_shown.borrow_mut() = true;
@@ -266,33 +269,34 @@ fn toolbar(model: Model) -> impl IntoElement {
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(view().flex_1())
-                .child(action_button("刷新会话", {
+                .child(action_button(move || nsh_core::t!("refresh_sessions"), {
                     let model = model.clone();
                     move || {
                         model.sessions.set(list_sessions());
-                        model.status.set(format!(
-                            "找到 {} 个可附着会话",
-                            model.sessions.get_untracked().len()
+                        model.status.set(i18n::encode(
+                            "sessions_found",
+                            &[("count", model.sessions.get_untracked().len().to_string())],
                         ));
                     }
                 }))
-                .child(action_button("刷新树", {
+                .child(action_button(move || nsh_core::t!("refresh_tree"), {
                     let model = model.clone();
                     move || refresh_now(model.clone(), true)
                 }))
                 .child(action_button(
                     move || {
                         if model.live.get() {
-                            "暂停刷新"
+                            nsh_core::t!("pause_refresh")
                         } else {
-                            "继续刷新"
+                            nsh_core::t!("resume_refresh")
                         }
                     },
                     {
                         let model = model.clone();
                         move || model.live.update(|live| *live = !*live)
                     },
-                )),
+                ))
+                .child(language_switch()),
         )
         .child(
             view()
@@ -303,20 +307,20 @@ fn toolbar(model: Model) -> impl IntoElement {
                     input()
                         .flex_1()
                         .value(move || model.target.get())
-                        .placeholder("应用目录，里面要有 nsh.json")
+                        .placeholder(move || nsh_core::t!("target_placeholder"))
                         .on_change({
                             let model = model.clone();
                             move |value: &str| model.target.set(value.to_owned())
                         }),
                 )
-                .child(action_button("打开检查窗口", {
+                .child(action_button(move || nsh_core::t!("open_inspectable"), {
                     let model = model.clone();
                     move || open_target(model.clone())
                 })),
         )
         .child(session_row(model.clone()))
         .child(
-            text(move || model.status.get())
+            text(move || i18n::localize(&model.status.get()))
                 .text_size(px(12.0))
                 .text_color(move || theme().muted_foreground),
         )
@@ -332,7 +336,7 @@ fn session_row(model: Model) -> impl IntoElement {
                 let info: SessionInfo = info.get();
                 let port = info.port;
                 let selected = model.selected_session.get() == Some(port);
-                let label = session_label(&info);
+                let info_for_label = info.clone();
                 button()
                     .selected(selected)
                     .px_2()
@@ -350,13 +354,17 @@ fn session_row(model: Model) -> impl IntoElement {
                         let info = info.clone();
                         move || attach_session(model.clone(), info.clone())
                     })
-                    .child(text(label).text_size(px(12.0)).text_color(move || {
-                        if selected {
-                            theme().primary_foreground
-                        } else {
-                            theme().foreground
-                        }
-                    }))
+                    .child(
+                        text(move || session_label(&info_for_label, &nsh_core::t!("session")))
+                            .text_size(px(12.0))
+                            .text_color(move || {
+                                if selected {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().foreground
+                                }
+                            }),
+                    )
             }
         },
     ))
@@ -370,7 +378,7 @@ fn tree_pane(model: Model) -> impl IntoElement {
         .border_color(move || theme().border)
         .child(
             view().h(px(32.0)).px_3().flex_row().items_center().child(
-                text(move || format!("控件树  {} 个节点", model.rows.get().len()))
+                text(move || nsh_core::t!("tree_heading", count = model.rows.get().len()))
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground),
             ),
@@ -449,7 +457,7 @@ fn detail_pane(model: Model) -> impl IntoElement {
             .gap_3()
             .p_3()
             .child(
-                text("属性")
+                text(move || nsh_core::t!("properties"))
                     .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD),
             )
@@ -462,13 +470,13 @@ fn detail_pane(model: Model) -> impl IntoElement {
 
 fn detail_content(model: Model) -> AnyElement {
     if model.selected_node.get().is_none() {
-        return text("在左侧选一个节点，查看布局、样式和文本。")
+        return text(move || nsh_core::t!("pick_node"))
             .text_size(px(12.0))
             .text_color(move || theme().muted_foreground)
             .into_element();
     }
     if model.detail.get().is_none() {
-        return text("正在读取该节点的样式…")
+        return text(move || nsh_core::t!("loading_style"))
             .text_size(px(12.0))
             .text_color(move || theme().muted_foreground)
             .into_element();
@@ -484,10 +492,13 @@ fn detail_body(model: Model) -> impl IntoElement {
         .and_then(|id| model.rows.get().into_iter().find(|row| row.id == id));
     let mut lines = Vec::new();
     if let Some(row) = row {
-        lines.push(("节点".to_owned(), format!("{}  view:{}", row.kind, row.id)));
+        lines.push((
+            nsh_core::t!("node"),
+            format!("{}  view:{}", row.kind, row.id),
+        ));
         lines.push((
             "testID".to_owned(),
-            row.test_id.clone().unwrap_or_else(|| "（无）".to_owned()),
+            row.test_id.clone().unwrap_or_else(|| nsh_core::t!("none")),
         ));
         lines.push((
             "frame".to_owned(),
@@ -497,7 +508,7 @@ fn detail_body(model: Model) -> impl IntoElement {
             ),
         ));
         lines.push((
-            "状态".to_owned(),
+            nsh_core::t!("state"),
             format!(
                 "hidden={}  clipped={}  clips={}  scroll={}  children={}",
                 row.hidden, row.clipped, row.clips, row.scroll, row.child_count
@@ -600,7 +611,7 @@ fn detail_body(model: Model) -> impl IntoElement {
         ));
     }
     for err in &detail.errors {
-        lines.push(("读取失败".to_owned(), err.clone()));
+        lines.push((nsh_core::t!("read_failed"), i18n::localize(err)));
     }
 
     view()
@@ -619,6 +630,47 @@ fn detail_body(model: Model) -> impl IntoElement {
         }))
 }
 
+fn language_switch() -> impl IntoElement {
+    view()
+        .flex_row()
+        .gap_1()
+        .child(language_button("lang.en", false))
+        .child(language_button("lang.zh", true))
+}
+
+fn language_button(key: &'static str, chinese: bool) -> impl IntoElement {
+    button()
+        .selected(move || i18n::is_chinese() == chinese)
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .bg(move || {
+            if i18n::is_chinese() == chinese {
+                theme().primary
+            } else {
+                theme().secondary
+            }
+        })
+        .on_press(move || {
+            if chinese {
+                i18n::use_chinese();
+            } else {
+                i18n::use_english();
+            }
+        })
+        .child(
+            text(move || nsh_core::t!(key))
+                .text_size(px(12.0))
+                .text_color(move || {
+                    if i18n::is_chinese() == chinese {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
 fn action_button(
     label: impl IntoReactive<SharedString> + 'static,
     on_press: impl Fn() + 'static,
@@ -634,7 +686,10 @@ fn action_button(
 
 fn attach_session(model: Model, info: SessionInfo) {
     model.busy.set(true);
-    model.status.set(format!("正在附着 :{} …", info.port));
+    model.status.set(i18n::encode(
+        "attaching",
+        &[("port", info.port.to_string())],
+    ));
     spawn(async move {
         let result = blocking({
             let info = info.clone();
@@ -663,7 +718,7 @@ fn attach_session(model: Model, info: SessionInfo) {
 
 fn open_target(model: Model) {
     model.busy.set(true);
-    model.status.set("正在打开可检查窗口…".to_owned());
+    model.status.set(i18n::encode("opening_inspectable", &[]));
     spawn(async move {
         let dir = model.target.get_untracked();
         let result = blocking(move || open_inspectable(std::path::Path::new(&dir))).await;
@@ -697,7 +752,7 @@ fn refresh_now(model: Model, announce: bool) {
 async fn refresh_tree(model: Model, announce: bool) {
     if !session_connected(&model) {
         if announce {
-            model.status.set("还没有附着到会话".to_owned());
+            model.status.set(i18n::encode("not_attached", &[]));
         }
         model.busy.set(false);
         return;
@@ -705,11 +760,11 @@ async fn refresh_tree(model: Model, announce: bool) {
     let session = model.session.clone();
     let snapshot = blocking(move || {
         let Ok(guard) = session.lock() else {
-            return Err("会话锁定失败".to_owned());
+            return Err(i18n::encode("lock_failed", &[]));
         };
         match guard.as_ref() {
             Some(session) => session.snapshot(),
-            None => Err("还没有附着到会话".to_owned()),
+            None => Err(i18n::encode("not_attached", &[])),
         }
     })
     .await;
@@ -719,9 +774,10 @@ async fn refresh_tree(model: Model, announce: bool) {
             model.host_name.set(host.clone());
             model.rows.set(rows.clone());
             if announce {
-                model
-                    .status
-                    .set(format!("已读取 {} 的 {} 个节点", host, rows.len()));
+                model.status.set(i18n::encode(
+                    "read_nodes",
+                    &[("host", host.clone()), ("count", rows.len().to_string())],
+                ));
             }
             let keep = selected.filter(|id| rows.iter().any(|row| row.id == *id));
             let next = keep.or_else(|| {

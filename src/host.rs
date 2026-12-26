@@ -1,4 +1,4 @@
-//! 为没有开发服务器的 Rust 应用打开一个可附着的检查窗口。
+//! Open an inspectable window for a Rust app that has no development server.
 
 use std::{
     fs,
@@ -37,28 +37,36 @@ pub fn default_target() -> PathBuf {
 }
 
 pub fn open_inspectable(app_dir: &Path) -> Result<Hosted, String> {
-    let app_dir = app_dir
-        .canonicalize()
-        .map_err(|err| format!("找不到应用目录 {}：{err}", app_dir.display()))?;
+    let app_dir = app_dir.canonicalize().map_err(|err| {
+        crate::i18n::encode(
+            "error.missing_dir",
+            &[
+                ("path", app_dir.display().to_string()),
+                ("error", err.to_string()),
+            ],
+        )
+    })?;
     if !is_app_dir(&app_dir) {
-        return Err(format!("{} 里没有 nsh.json", app_dir.display()));
+        return Err(crate::i18n::encode(
+            "error.no_nsh_json",
+            &[("path", app_dir.display().to_string())],
+        ));
     }
     if !is_rust_app(&app_dir) {
-        return Err(
-            "这个目录是 TSX 应用。请先在该目录运行 nsh run，再回到这里点「附着」。".to_owned(),
-        );
+        return Err(crate::i18n::encode("error.tsx_app", &[]));
     }
     let host = ensure_host(&app_dir)?;
 
     let token = random_token()?;
     let server = DevServer::start(
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        // 空版本让开发服务器改发 JS 源码，避免把引擎字节码版本写死在检查器里。
+        // An empty version makes the development server send JS source, so the
+        // inspector does not hard-code an engine bytecode version.
         "",
         Some(app_dir.clone()),
         |_| {},
     )
-    .map_err(|err| format!("无法启动检查用开发服务器：{err}"))?;
+    .map_err(|err| crate::i18n::encode("error.dev_server", &[("error", err.to_string())]))?;
     server.set_attach_token(Some(token.clone()));
     server.publish_root();
 
@@ -80,22 +88,32 @@ pub fn open_inspectable(app_dir: &Path) -> Result<Hosted, String> {
         }
         command.stdout(Stdio::from(file));
     }
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("无法启动开发宿主 {}：{err}", host.display()))?;
+    let mut child = command.spawn().map_err(|err| {
+        crate::i18n::encode(
+            "error.spawn_host",
+            &[
+                ("path", host.display().to_string()),
+                ("error", err.to_string()),
+            ],
+        )
+    })?;
 
     let deadline = Instant::now() + CONNECT;
     while server.clients() == 0 {
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("开发宿主在连上之前退出了：{status}"));
+            return Err(crate::i18n::encode(
+                "error.host_exited",
+                &[("status", status.to_string())],
+            ));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            return Err("开发宿主没有在 45 秒内连上检查服务器".to_owned());
+            return Err(crate::i18n::encode("error.host_timeout", &[]));
         }
         thread::sleep(Duration::from_millis(40));
     }
-    // 宿主连上后还要挂上根组件，稍等再附着。
+    // The host still has to mount the root component after connecting; wait a
+    // moment before attaching.
     thread::sleep(Duration::from_millis(1200));
 
     Ok(Hosted {
@@ -113,28 +131,34 @@ pub fn ensure_host(app_dir: &Path) -> Result<PathBuf, String> {
     let kind = host_kind();
     let manifest = app_dir.join(".nsh/rust/Cargo.toml");
     if !manifest.exists() {
-        return find_host(app_dir).ok_or_else(|| {
-            "应用还没有生成 .nsh/rust 工作区，请先在该目录运行一次 nsh run".to_owned()
-        });
+        return find_host(app_dir).ok_or_else(|| crate::i18n::encode("error.no_workspace", &[]));
     }
-    let package = host_package(app_dir).ok_or_else(|| format!("找不到 {kind} 包名"))?;
+    let package = host_package(app_dir).ok_or_else(|| {
+        crate::i18n::encode("error.no_host_package", &[("kind", kind.to_owned())])
+    })?;
     // Always rebuild: an older host (for example nsh 0.10) still
     // answers Ready, then drops LayoutTree as an unknown step.
     let status = Command::new("cargo")
         .args([
             "build",
             "--manifest-path",
-            manifest.to_str().ok_or("路径不是 UTF-8")?,
+            manifest
+                .to_str()
+                .ok_or_else(|| crate::i18n::encode("error.path_not_utf8", &[]))?,
             "-p",
             &package,
         ])
         .current_dir(app_dir)
         .status()
-        .map_err(|err| format!("无法构建开发宿主：{err}"))?;
+        .map_err(|err| crate::i18n::encode("error.build_host", &[("error", err.to_string())]))?;
     if !status.success() {
-        return Err(format!("构建 {kind} 失败"));
+        return Err(crate::i18n::encode(
+            "error.build_failed",
+            &[("kind", kind.to_owned())],
+        ));
     }
-    find_host(app_dir).ok_or_else(|| format!("构建完成，但仍找不到 {kind} 可执行文件"))
+    find_host(app_dir)
+        .ok_or_else(|| crate::i18n::encode("error.host_missing", &[("kind", kind.to_owned())]))
 }
 
 fn find_host(app_dir: &Path) -> Option<PathBuf> {
@@ -230,6 +254,7 @@ fn env_dir() -> PathBuf {
 
 fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|err| format!("无法生成附着令牌：{err}"))?;
+    getrandom::fill(&mut bytes)
+        .map_err(|err| crate::i18n::encode("error.token", &[("error", err.to_string())]))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }

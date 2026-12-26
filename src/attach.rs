@@ -1,4 +1,5 @@
-//! 附着到本机 NSH 开发会话，读取控件树和选中节点的样式。
+//! Attach to a local NSH development session and read the control tree and
+//! the selected node's styles.
 
 use std::{
     env, fs,
@@ -15,7 +16,7 @@ use serde::Deserialize;
 
 const STEP: Duration = Duration::from_secs(15);
 
-/// 本机一个可附着的开发会话。
+/// A local development session that can be attached.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionInfo {
     pub port: u16,
@@ -23,7 +24,7 @@ pub struct SessionInfo {
     pub app: Option<PathBuf>,
 }
 
-/// 控件树上的一行，按深度展开。
+/// One row of the control tree, flattened by depth.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TreeRow {
     pub id: u32,
@@ -41,7 +42,7 @@ pub struct TreeRow {
     pub child_count: usize,
 }
 
-/// 选中节点的布局、样式和文本。
+/// Layout, styles, and text of the selected node.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodeDetail {
     pub selector: String,
@@ -53,14 +54,14 @@ pub struct NodeDetail {
     pub errors: Vec<String>,
 }
 
-/// 一次刷新拿到的树。
+/// The tree from one refresh.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub host: String,
     pub rows: Vec<TreeRow>,
 }
 
-/// 屏幕上的一块矩形，原点在主屏左上角，y 向下。
+/// A screen rectangle. Origin is the top-left of the primary display; y grows down.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenRect {
     pub x: f32,
@@ -69,7 +70,7 @@ pub struct ScreenRect {
     pub height: f32,
 }
 
-/// 选中节点在屏幕上的高亮框，以及它所在的目标窗口外框。
+/// The selected node's highlight on screen, plus the outer bounds of its target window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Highlight {
     pub rect: ScreenRect,
@@ -77,7 +78,7 @@ pub struct Highlight {
 }
 
 impl Highlight {
-    /// 目标窗口移动后，高亮框跟着走，相对窗口的位置不变。
+    /// Keep the highlight in the same place relative to the target after the window moves.
     pub fn moved_to(self, target: ScreenRect) -> Self {
         Self {
             rect: ScreenRect {
@@ -140,15 +141,18 @@ impl Session {
         let (attachment, hosts) = Attachment::connect(addr, &info.token)?;
         let host = hosts.iter().rev().find(|host| host.steps).ok_or_else(|| {
             if hosts.is_empty() {
-                "会话已启动，但还没有宿主窗口连上来".to_owned()
+                crate::i18n::encode("error.no_host_window", &[])
             } else {
-                format!(
-                    "已连接的宿主都不接受检查步骤：{}",
-                    hosts
-                        .iter()
-                        .map(|host| host.device.as_str())
-                        .collect::<Vec<_>>()
-                        .join("、")
+                crate::i18n::encode(
+                    "error.hosts_no_steps",
+                    &[(
+                        "hosts",
+                        hosts
+                            .iter()
+                            .map(|host| host.device.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    )],
                 )
             }
         })?;
@@ -164,7 +168,7 @@ impl Session {
                 TestStep::Ready { timeout_ms: 12_000 },
                 Duration::from_secs(15),
             )
-            .map_err(|err| format!("宿主已连接，但界面还没准备好：{err}"))?;
+            .map_err(|err| crate::i18n::encode("error.host_not_ready", &[("error", err)]))?;
         Ok(session)
     }
 
@@ -172,8 +176,9 @@ impl Session {
         let value = self
             .attachment
             .step(self.host_id, TestStep::LayoutTree, STEP)?;
-        let nodes: Vec<LayoutNode> =
-            serde_json::from_value(value).map_err(|err| format!("控件树格式无法解析：{err}"))?;
+        let nodes: Vec<LayoutNode> = serde_json::from_value(value).map_err(|err| {
+            crate::i18n::encode("error.layout_tree", &[("error", err.to_string())])
+        })?;
         Ok(Snapshot {
             host: self.host_name.clone(),
             rows: flatten(&nodes),
@@ -190,19 +195,19 @@ impl Session {
             selector: selector.clone(),
         }) {
             Ok(layout) => detail.layout = layout,
-            Err(err) => detail.errors.push(format!("layout：{err}")),
+            Err(err) => detail.errors.push(format!("layout: {err}")),
         }
         match self.query::<Option<ViewStyle>>(TestStep::ViewStyle {
             selector: selector.clone(),
         }) {
             Ok(style) => detail.view_style = style,
-            Err(err) => detail.errors.push(format!("viewStyle：{err}")),
+            Err(err) => detail.errors.push(format!("viewStyle: {err}")),
         }
         match self.query::<Vec<String>>(TestStep::Texts {
             selector: Some(selector.clone()),
         }) {
             Ok(texts) => detail.texts = texts,
-            Err(err) => detail.errors.push(format!("texts：{err}")),
+            Err(err) => detail.errors.push(format!("texts: {err}")),
         }
         match self.query::<SpanStyle>(TestStep::SpanStyle {
             selector: selector.clone(),
@@ -214,12 +219,12 @@ impl Session {
             selector: Some(selector),
         }) {
             Ok(node) => detail.accessibility = node,
-            Err(err) => detail.errors.push(format!("accessibility：{err}")),
+            Err(err) => detail.errors.push(format!("accessibility: {err}")),
         }
         detail
     }
 
-    /// 把选中节点的布局换算成目标窗口内容区上的屏幕坐标。
+    /// Map the selected node's layout onto screen coordinates in the target window's content area.
     pub fn highlight(&self, id: u32) -> Result<Option<Highlight>, String> {
         let Some(window) = self.target_window()? else {
             return Ok(None);
@@ -268,7 +273,8 @@ impl Session {
 
     fn query<T: serde::de::DeserializeOwned>(&self, step: TestStep) -> Result<T, String> {
         let value = self.attachment.step(self.host_id, step, STEP)?;
-        serde_json::from_value(value).map_err(|err| format!("返回值无法解析：{err}"))
+        serde_json::from_value(value)
+            .map_err(|err| crate::i18n::encode("error.bad_value", &[("error", err.to_string())]))
     }
 }
 
@@ -319,10 +325,10 @@ fn platform_cache_dir() -> Option<PathBuf> {
     }
 }
 
-pub fn session_label(info: &SessionInfo) -> String {
+pub fn session_label(info: &SessionInfo, unnamed: &str) -> String {
     match &info.app {
         Some(app) => format!("{}  ·  :{}", app_name(app), info.port),
-        None => format!("会话  ·  :{}", info.port),
+        None => format!("{unnamed}  ·  :{}", info.port),
     }
 }
 

@@ -20,7 +20,8 @@ fn main() -> impl std::process::Termination {
         .app_info_json(
             r#"{"id":"dev.nsh.inspector","name":"NSH Inspector","version":"0.1.0","build":1}"#,
         )
-        .capabilities_json(r#"{"windows":{"overlay":true}}"#);
+        .capabilities_json(r#"{"windows":{"overlay":true}}"#)
+        .translations_json(include_str!("../translations.json"));
     platform::run_app(
         platform::AppSource::Rust(root),
         platform::AppOptions {
