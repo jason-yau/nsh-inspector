@@ -1,0 +1,435 @@
+//! 附着到本机 NSH 开发会话，读取控件树和选中节点的样式。
+
+use std::{
+    env, fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use nsh_dev::{
+    Attachment,
+    protocol::{AccessibilityNode, LayoutNode, SpanStyle, TestStep, ViewLayout, ViewStyle},
+};
+use serde::Deserialize;
+
+const STEP: Duration = Duration::from_secs(15);
+
+/// 本机一个可附着的开发会话。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SessionInfo {
+    pub port: u16,
+    pub token: String,
+    pub app: Option<PathBuf>,
+}
+
+/// 控件树上的一行，按深度展开。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TreeRow {
+    pub id: u32,
+    pub depth: u32,
+    pub kind: String,
+    pub test_id: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub hidden: bool,
+    pub clipped: bool,
+    pub clips: bool,
+    pub scroll: bool,
+    pub child_count: usize,
+}
+
+/// 选中节点的布局、样式和文本。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeDetail {
+    pub selector: String,
+    pub layout: Option<ViewLayout>,
+    pub view_style: Option<ViewStyle>,
+    pub span_style: Option<SpanStyle>,
+    pub texts: Vec<String>,
+    pub accessibility: Option<AccessibilityNode>,
+    pub errors: Vec<String>,
+}
+
+/// 一次刷新拿到的树。
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub host: String,
+    pub rows: Vec<TreeRow>,
+}
+
+/// 屏幕上的一块矩形，原点在主屏左上角，y 向下。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// 选中节点在屏幕上的高亮框，以及它所在的目标窗口外框。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Highlight {
+    pub rect: ScreenRect,
+    pub target: ScreenRect,
+}
+
+impl Highlight {
+    /// 目标窗口移动后，高亮框跟着走，相对窗口的位置不变。
+    pub fn moved_to(self, target: ScreenRect) -> Self {
+        Self {
+            rect: ScreenRect {
+                x: self.rect.x + target.x - self.target.x,
+                y: self.rect.y + target.y - self.target.y,
+                width: self.rect.width,
+                height: self.rect.height,
+            },
+            target,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowStateWire {
+    visible: bool,
+    bounds: BoundsWire,
+    content_bounds: BoundsWire,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct BoundsWire {
+    origin: PointWire,
+    size: SizeWire,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PointWire {
+    x: f32,
+    y: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SizeWire {
+    width: f32,
+    height: f32,
+}
+
+impl BoundsWire {
+    fn screen_rect(&self) -> ScreenRect {
+        ScreenRect {
+            x: self.origin.x,
+            y: self.origin.y,
+            width: self.size.width,
+            height: self.size.height,
+        }
+    }
+}
+
+pub struct Session {
+    attachment: Attachment,
+    host_id: u64,
+    host_name: String,
+}
+
+impl Session {
+    pub fn connect(info: &SessionInfo) -> Result<Self, String> {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, info.port));
+        let (attachment, hosts) = Attachment::connect(addr, &info.token)?;
+        let host = hosts.iter().rev().find(|host| host.steps).ok_or_else(|| {
+            if hosts.is_empty() {
+                "会话已启动，但还没有宿主窗口连上来".to_owned()
+            } else {
+                format!(
+                    "已连接的宿主都不接受检查步骤：{}",
+                    hosts
+                        .iter()
+                        .map(|host| host.device.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                )
+            }
+        })?;
+        let session = Self {
+            host_id: host.id,
+            host_name: host.device.clone(),
+            attachment,
+        };
+        session
+            .attachment
+            .step(
+                session.host_id,
+                TestStep::Ready { timeout_ms: 12_000 },
+                Duration::from_secs(15),
+            )
+            .map_err(|err| format!("宿主已连接，但界面还没准备好：{err}"))?;
+        Ok(session)
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot, String> {
+        let value = self
+            .attachment
+            .step(self.host_id, TestStep::LayoutTree, STEP)?;
+        let nodes: Vec<LayoutNode> =
+            serde_json::from_value(value).map_err(|err| format!("控件树格式无法解析：{err}"))?;
+        Ok(Snapshot {
+            host: self.host_name.clone(),
+            rows: flatten(&nodes),
+        })
+    }
+
+    pub fn detail(&self, id: u32) -> NodeDetail {
+        let selector = format!("view:{id}");
+        let mut detail = NodeDetail {
+            selector: selector.clone(),
+            ..NodeDetail::default()
+        };
+        match self.query::<Option<ViewLayout>>(TestStep::Layout {
+            selector: selector.clone(),
+        }) {
+            Ok(layout) => detail.layout = layout,
+            Err(err) => detail.errors.push(format!("layout：{err}")),
+        }
+        match self.query::<Option<ViewStyle>>(TestStep::ViewStyle {
+            selector: selector.clone(),
+        }) {
+            Ok(style) => detail.view_style = style,
+            Err(err) => detail.errors.push(format!("viewStyle：{err}")),
+        }
+        match self.query::<Vec<String>>(TestStep::Texts {
+            selector: Some(selector.clone()),
+        }) {
+            Ok(texts) => detail.texts = texts,
+            Err(err) => detail.errors.push(format!("texts：{err}")),
+        }
+        match self.query::<SpanStyle>(TestStep::SpanStyle {
+            selector: selector.clone(),
+        }) {
+            Ok(style) => detail.span_style = Some(style),
+            Err(_) => {}
+        }
+        match self.query::<Option<AccessibilityNode>>(TestStep::Accessibility {
+            selector: Some(selector),
+        }) {
+            Ok(node) => detail.accessibility = node,
+            Err(err) => detail.errors.push(format!("accessibility：{err}")),
+        }
+        detail
+    }
+
+    /// 把选中节点的布局换算成目标窗口内容区上的屏幕坐标。
+    pub fn highlight(&self, id: u32) -> Result<Option<Highlight>, String> {
+        let Some(window) = self.target_window()? else {
+            return Ok(None);
+        };
+        if !window.visible {
+            return Ok(None);
+        }
+        let selector = format!("view:{id}");
+        let layout = self.query::<Option<ViewLayout>>(TestStep::Layout { selector })?;
+        let Some(layout) = layout else {
+            return Ok(None);
+        };
+        if layout.hidden || layout.width < 1.0 || layout.height < 1.0 {
+            return Ok(None);
+        }
+        Ok(Some(Highlight {
+            rect: ScreenRect {
+                x: window.content_bounds.origin.x + layout.x,
+                y: window.content_bounds.origin.y + layout.y,
+                width: layout.width,
+                height: layout.height,
+            },
+            target: window.bounds.screen_rect(),
+        }))
+    }
+
+    fn target_window(&self) -> Result<Option<WindowStateWire>, String> {
+        if let Some(state) = self.window_state("main")? {
+            return Ok(Some(state));
+        }
+        let ids = self.query::<Vec<String>>(TestStep::WindowIds)?;
+        for id in ids {
+            if id == "main" {
+                continue;
+            }
+            if let Some(state) = self.window_state(&id)? {
+                return Ok(Some(state));
+            }
+        }
+        Ok(None)
+    }
+
+    fn window_state(&self, id: &str) -> Result<Option<WindowStateWire>, String> {
+        self.query(TestStep::WindowState { id: id.to_owned() })
+    }
+
+    fn query<T: serde::de::DeserializeOwned>(&self, step: TestStep) -> Result<T, String> {
+        let value = self.attachment.step(self.host_id, step, STEP)?;
+        serde_json::from_value(value).map_err(|err| format!("返回值无法解析：{err}"))
+    }
+}
+
+pub fn list_sessions() -> Vec<SessionInfo> {
+    let dir = cache_dir().join("dev-sessions");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut sessions: Vec<SessionInfo> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let port: u16 = name.to_str()?.strip_suffix(".attach")?.parse().ok()?;
+            let token = fs::read_to_string(entry.path()).ok()?;
+            let app = fs::read(dir.join(format!("{port}.app")))
+                .ok()
+                .map(|bytes| PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()));
+            Some(SessionInfo {
+                port,
+                token: token.trim().to_owned(),
+                app,
+            })
+        })
+        .collect();
+    sessions.sort_by_key(|session| session.port);
+    sessions
+}
+
+pub fn cache_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("NSH_CACHE") {
+        return PathBuf::from(dir);
+    }
+    platform_cache_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("nsh")
+}
+
+fn platform_cache_dir() -> Option<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home.map(|home| home.join("Library/Caches"))
+    } else {
+        env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.map(|home| home.join(".cache")))
+    }
+}
+
+pub fn session_label(info: &SessionInfo) -> String {
+    match &info.app {
+        Some(app) => format!("{}  ·  :{}", app_name(app), info.port),
+        None => format!("会话  ·  :{}", info.port),
+    }
+}
+
+fn app_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn flatten(nodes: &[LayoutNode]) -> Vec<TreeRow> {
+    let mut children = vec![0usize; nodes.len()];
+    let index: std::collections::HashMap<u32, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.id, i))
+        .collect();
+    for node in nodes {
+        if let Some(&parent) = index.get(&node.parent) {
+            children[parent] += 1;
+        }
+    }
+    let mut depth_of = std::collections::HashMap::new();
+    let mut clip_of: std::collections::HashMap<u32, Option<(f32, f32, f32, f32)>> =
+        std::collections::HashMap::new();
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let depth = index
+                .get(&node.parent)
+                .and_then(|parent| depth_of.get(&nodes[*parent].id).copied())
+                .map(|depth: u32| depth + 1)
+                .unwrap_or(0);
+            depth_of.insert(node.id, depth);
+            let parent_clip = index
+                .get(&node.parent)
+                .and_then(|parent| clip_of.get(&nodes[*parent].id).copied())
+                .flatten();
+            let clipped = parent_clip.is_some_and(|(l, t, r, b)| {
+                node.x < l || node.y < t || node.x + node.width > r || node.y + node.height > b
+            });
+            let own = if node.clips || node.scroll {
+                let rect = (node.x, node.y, node.x + node.width, node.y + node.height);
+                Some(parent_clip.map_or(rect, |(l, t, r, b)| {
+                    (l.max(rect.0), t.max(rect.1), r.min(rect.2), b.min(rect.3))
+                }))
+            } else {
+                parent_clip
+            };
+            clip_of.insert(node.id, own);
+            TreeRow {
+                id: node.id,
+                depth,
+                kind: node.kind.clone(),
+                test_id: node.test_id.clone(),
+                x: node.x.round() as i32,
+                y: node.y.round() as i32,
+                width: node.width.round() as i32,
+                height: node.height.round() as i32,
+                hidden: node.hidden,
+                clipped,
+                clips: node.clips,
+                scroll: node.scroll,
+                child_count: children[i],
+            }
+        })
+        .collect()
+}
+
+pub fn hex_color(color: u32) -> String {
+    format!("#{color:08x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlight_follows_the_target_window() {
+        let highlight = Highlight {
+            rect: ScreenRect {
+                x: 120.0,
+                y: 80.0,
+                width: 40.0,
+                height: 20.0,
+            },
+            target: ScreenRect {
+                x: 100.0,
+                y: 50.0,
+                width: 800.0,
+                height: 600.0,
+            },
+        };
+        let moved = highlight.moved_to(ScreenRect {
+            x: 140.0,
+            y: 90.0,
+            width: 800.0,
+            height: 600.0,
+        });
+        assert_eq!(moved.rect.x, 160.0);
+        assert_eq!(moved.rect.y, 120.0);
+        assert_eq!(moved.rect.width, 40.0);
+        assert_eq!(moved.target.x, 140.0);
+    }
+
+    #[test]
+    fn cache_dir_ends_with_nsh() {
+        assert!(cache_dir().ends_with("nsh"));
+    }
+}

@@ -1,0 +1,835 @@
+//! 独立的 NSH 控件树检查器：附着开发会话，显示树和选中节点的样式。
+
+mod attach;
+mod host;
+mod stack;
+
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+use nsh_base::{button, input, theme};
+use nsh_core::desktop::{WindowAttributes, WindowFrame, WindowKind, WindowPosition, Workspaces};
+use nsh_core::element::desktop::{WindowRef, open_window, window as app_window};
+use nsh_core::prelude::*;
+
+use crate::attach::{
+    Highlight, NodeDetail, Session, SessionInfo, Snapshot, TreeRow, hex_color, list_sessions,
+    session_label,
+};
+use crate::host::{default_target, open_inspectable};
+
+#[native_module("nsh-inspector/native")]
+fn ui_set(registry: &mut Registry) {
+    registry.register::<App>();
+}
+
+#[derive(Clone)]
+struct Model {
+    sessions: Signal<Vec<SessionInfo>>,
+    selected_session: Signal<Option<u16>>,
+    target: Signal<String>,
+    status: Signal<String>,
+    host_name: Signal<String>,
+    rows: Signal<Vec<TreeRow>>,
+    selected_node: Signal<Option<u32>>,
+    detail: Signal<Option<NodeDetail>>,
+    live: Signal<bool>,
+    busy: Signal<bool>,
+    session: Arc<Mutex<Option<Session>>>,
+    hosted: Arc<Mutex<Option<host::Hosted>>>,
+    highlight: Rc<RefCell<Option<WindowRef>>>,
+    highlight_geom: Rc<RefCell<Option<Highlight>>>,
+    highlight_shown: Rc<RefCell<bool>>,
+}
+
+impl Model {
+    fn new() -> Self {
+        Self {
+            sessions: signal(list_sessions()),
+            selected_session: signal(None),
+            target: signal(default_target().display().to_string()),
+            status: signal("选择一个已附着的开发会话，或为 Rust 应用打开检查窗口。".to_owned()),
+            host_name: signal(String::new()),
+            rows: signal(Vec::new()),
+            selected_node: signal(None),
+            detail: signal(None),
+            live: signal(true),
+            busy: signal(false),
+            session: Arc::new(Mutex::new(None)),
+            hosted: Arc::new(Mutex::new(None)),
+            highlight: Rc::new(RefCell::new(None)),
+            highlight_geom: Rc::new(RefCell::new(None)),
+            highlight_shown: Rc::new(RefCell::new(false)),
+        }
+    }
+}
+
+#[component]
+pub fn App() -> impl IntoElement {
+    let model = Model::new();
+    start_live_refresh(model.clone());
+    start_highlight(model.clone());
+    let content = {
+        let model = model.clone();
+        move || inspector(model.clone())
+    };
+    app_window().id("main").content(content)
+}
+
+fn start_live_refresh(model: Model) {
+    spawn(async move {
+        loop {
+            let _ = blocking(|| thread::sleep(Duration::from_millis(900))).await;
+            if model.live.get_untracked() && !model.busy.get_untracked() {
+                refresh_tree(model.clone(), false).await;
+            }
+        }
+    });
+}
+
+fn start_highlight(model: Model) {
+    spawn(async move {
+        loop {
+            let _ = blocking(|| thread::sleep(Duration::from_millis(120))).await;
+            if !model.busy.get_untracked() {
+                follow_highlight(model.clone());
+            }
+        }
+    });
+}
+
+fn highlight_view() -> impl IntoElement {
+    view()
+        .flex_1()
+        .border_2()
+        .border_color(rgba(0x2563ebff))
+        .bg(rgba(0x3b82f64d))
+}
+
+fn apply_highlight(model: &Model, highlight: Option<Highlight>) {
+    let Some(highlight) = highlight else {
+        if let Some(window) = model.highlight.borrow_mut().take() {
+            window.close();
+        }
+        *model.highlight_geom.borrow_mut() = None;
+        *model.highlight_shown.borrow_mut() = false;
+        stack::reset();
+        return;
+    };
+    *model.highlight_geom.borrow_mut() = Some(highlight);
+    let Some(moved) = stack::follow(highlight) else {
+        hide_highlight(model);
+        return;
+    };
+    let rect = moved.rect;
+    let frame = WindowFrame {
+        x: Some(px(rect.x)),
+        y: Some(px(rect.y)),
+        width: Some(px(rect.width.max(1.0))),
+        height: Some(px(rect.height.max(1.0))),
+        animated: Some(false),
+    };
+    if let Some(window) = model.highlight.borrow().clone() {
+        window.set_bounds(frame);
+        present_highlight(model, &window);
+        stack::restack(moved);
+        return;
+    }
+    let opened = open_window(
+        app_window()
+            .id("highlight")
+            .kind(WindowKind::Overlay)
+            .attributes({
+                let mut attributes = WindowAttributes::default();
+                attributes.workspaces = Some(Workspaces::Current);
+                attributes
+            })
+            .default_position(WindowPosition::At(point(px(rect.x), px(rect.y))))
+            .default_size(size(px(rect.width.max(1.0)), px(rect.height.max(1.0))))
+            .content(highlight_view),
+    );
+    if let Some(window) = opened {
+        window.set_bounds(frame);
+        present_highlight(model, &window);
+        stack::restack(moved);
+        *model.highlight.borrow_mut() = Some(window);
+    }
+}
+
+fn hide_highlight(model: &Model) {
+    if let Some(window) = model.highlight.borrow().clone() {
+        window.hide();
+    }
+    *model.highlight_shown.borrow_mut() = false;
+}
+
+fn present_highlight(model: &Model, window: &WindowRef) {
+    // `show` 在检查器不在前台时会把窗口抬到最前；只在窗口还没真正显示时调用。
+    let state = window.state();
+    if state.as_ref().is_some_and(|state| state.visible) {
+        *model.highlight_shown.borrow_mut() = true;
+        return;
+    }
+    let hidden = state.as_ref().is_some_and(|state| !state.visible);
+    if hidden || !*model.highlight_shown.borrow() {
+        window.show();
+        *model.highlight_shown.borrow_mut() = true;
+    }
+}
+
+fn follow_highlight(model: Model) {
+    let Some(highlight) = *model.highlight_geom.borrow() else {
+        return;
+    };
+    apply_highlight(&model, Some(highlight));
+}
+
+async fn update_highlight(model: Model) {
+    let Some(id) = model.selected_node.get_untracked() else {
+        apply_highlight(&model, None);
+        return;
+    };
+    if !session_connected(&model) {
+        apply_highlight(&model, None);
+        return;
+    }
+    let session = model.session.clone();
+    let highlight = blocking(move || {
+        let Ok(guard) = session.lock() else {
+            return Ok(None);
+        };
+        match guard.as_ref() {
+            Some(session) => session.highlight(id),
+            None => Ok(None),
+        }
+    })
+    .await;
+    if model.selected_node.get_untracked() != Some(id) {
+        return;
+    }
+    match highlight {
+        Ok(Ok(highlight)) => apply_highlight(&model, highlight),
+        _ => apply_highlight(&model, None),
+    }
+}
+
+fn session_connected(model: &Model) -> bool {
+    model
+        .session
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some())
+}
+
+fn inspector(model: Model) -> impl IntoElement {
+    view()
+        .flex_1()
+        .flex_col()
+        .bg(move || theme().background)
+        .text_color(move || theme().foreground)
+        .child(toolbar(model.clone()))
+        .child(
+            view()
+                .flex_1()
+                .flex_row()
+                .child(tree_pane(model.clone()))
+                .child(detail_pane(model)),
+        )
+}
+
+fn toolbar(model: Model) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text("NSH Inspector")
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(
+                    text(move || model.host_name.get())
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(view().flex_1())
+                .child(action_button("刷新会话", {
+                    let model = model.clone();
+                    move || {
+                        model.sessions.set(list_sessions());
+                        model.status.set(format!(
+                            "找到 {} 个可附着会话",
+                            model.sessions.get_untracked().len()
+                        ));
+                    }
+                }))
+                .child(action_button("刷新树", {
+                    let model = model.clone();
+                    move || refresh_now(model.clone(), true)
+                }))
+                .child(action_button(
+                    move || {
+                        if model.live.get() {
+                            "暂停刷新"
+                        } else {
+                            "继续刷新"
+                        }
+                    },
+                    {
+                        let model = model.clone();
+                        move || model.live.update(|live| *live = !*live)
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    input()
+                        .flex_1()
+                        .value(move || model.target.get())
+                        .placeholder("应用目录，里面要有 nsh.json")
+                        .on_change({
+                            let model = model.clone();
+                            move |value: &str| model.target.set(value.to_owned())
+                        }),
+                )
+                .child(action_button("打开检查窗口", {
+                    let model = model.clone();
+                    move || open_target(model.clone())
+                })),
+        )
+        .child(session_row(model.clone()))
+        .child(
+            text(move || model.status.get())
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+fn session_row(model: Model) -> impl IntoElement {
+    view().flex_row().flex_wrap().gap_2().child(each(
+        move || model.sessions.get(),
+        |info: &SessionInfo| info.port,
+        {
+            let model = model.clone();
+            move |info, _| {
+                let info: SessionInfo = info.get();
+                let port = info.port;
+                let selected = model.selected_session.get() == Some(port);
+                let label = session_label(&info);
+                button()
+                    .selected(selected)
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(move || {
+                        if selected {
+                            theme().primary
+                        } else {
+                            theme().secondary
+                        }
+                    })
+                    .on_press({
+                        let model = model.clone();
+                        let info = info.clone();
+                        move || attach_session(model.clone(), info.clone())
+                    })
+                    .child(text(label).text_size(px(12.0)).text_color(move || {
+                        if selected {
+                            theme().primary_foreground
+                        } else {
+                            theme().foreground
+                        }
+                    }))
+            }
+        },
+    ))
+}
+
+fn tree_pane(model: Model) -> impl IntoElement {
+    view()
+        .w(px(460.0))
+        .flex_col()
+        .border_r_1()
+        .border_color(move || theme().border)
+        .child(
+            view().h(px(32.0)).px_3().flex_row().items_center().child(
+                text(move || format!("控件树  {} 个节点", model.rows.get().len()))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+            ),
+        )
+        .child(scroll().flex_1().child(view().flex_col().child(each(
+            move || model.rows.get(),
+            |row: &TreeRow| row.id,
+            {
+                let model = model.clone();
+                move |row, _| tree_row(model.clone(), row)
+            },
+        ))))
+}
+
+fn tree_row(model: Model, row: ReadSignal<TreeRow>) -> impl IntoElement {
+    let id = row.get_untracked().id;
+    view()
+        .flex_row()
+        .items_center()
+        .h(px(28.0))
+        .pl(move || px(10.0 + row.get().depth as f32 * 14.0))
+        .pr_2()
+        .bg({
+            let model = model.clone();
+            move || {
+                if model.selected_node.get() == Some(id) {
+                    theme().accent
+                } else {
+                    theme().background
+                }
+            }
+        })
+        .hover(|style| style.bg(theme().secondary))
+        .on_press({
+            let model = model.clone();
+            move || select_node(model.clone(), id)
+        })
+        .child(
+            text(move || {
+                let row = row.get();
+                match &row.test_id {
+                    Some(test_id) => format!("{}  #{test_id}", row.kind),
+                    None => format!("{}  view:{}", row.kind, row.id),
+                }
+            })
+            .flex_1()
+            .text_size(px(12.0))
+            .font_weight(if row.get_untracked().test_id.is_some() {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            }),
+        )
+        .child(
+            text(move || {
+                let row = row.get();
+                format!(
+                    "{}×{}  @ {},{}{}{}",
+                    row.width,
+                    row.height,
+                    row.x,
+                    row.y,
+                    if row.hidden { "  hidden" } else { "" },
+                    if row.clipped { "  clipped" } else { "" },
+                )
+            })
+            .text_size(px(11.0))
+            .text_color(move || theme().muted_foreground),
+        )
+}
+
+fn detail_pane(model: Model) -> impl IntoElement {
+    scroll().flex_1().child(
+        view()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(
+                text("属性")
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(dynamic({
+                let model = model.clone();
+                move || detail_content(model.clone())
+            })),
+    )
+}
+
+fn detail_content(model: Model) -> AnyElement {
+    if model.selected_node.get().is_none() {
+        return text("在左侧选一个节点，查看布局、样式和文本。")
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground)
+            .into_element();
+    }
+    if model.detail.get().is_none() {
+        return text("正在读取该节点的样式…")
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground)
+            .into_element();
+    }
+    detail_body(model).into_element()
+}
+
+fn detail_body(model: Model) -> impl IntoElement {
+    let detail = model.detail.get().unwrap_or_default();
+    let row = model
+        .selected_node
+        .get()
+        .and_then(|id| model.rows.get().into_iter().find(|row| row.id == id));
+    let mut lines = Vec::new();
+    if let Some(row) = row {
+        lines.push(("节点".to_owned(), format!("{}  view:{}", row.kind, row.id)));
+        lines.push((
+            "testID".to_owned(),
+            row.test_id.clone().unwrap_or_else(|| "（无）".to_owned()),
+        ));
+        lines.push((
+            "frame".to_owned(),
+            format!(
+                "x {}  y {}  w {}  h {}",
+                row.x, row.y, row.width, row.height
+            ),
+        ));
+        lines.push((
+            "状态".to_owned(),
+            format!(
+                "hidden={}  clipped={}  clips={}  scroll={}  children={}",
+                row.hidden, row.clipped, row.clips, row.scroll, row.child_count
+            ),
+        ));
+    }
+    lines.push(("selector".to_owned(), detail.selector.clone()));
+    if let Some(layout) = &detail.layout {
+        lines.push((
+            "layout".to_owned(),
+            format!(
+                "x {:.1}  y {:.1}  w {:.1}  h {:.1}  hidden={}  clipped={}",
+                layout.x, layout.y, layout.width, layout.height, layout.hidden, layout.clipped
+            ),
+        ));
+    }
+    if let Some(style) = &detail.view_style {
+        lines.push((
+            "background".to_owned(),
+            style
+                .background_color
+                .map(hex_color)
+                .unwrap_or_else(|| "transparent".to_owned()),
+        ));
+        lines.push((
+            "opacity".to_owned(),
+            format!(
+                "{:.2}  effective {:.2}",
+                style.opacity, style.effective_opacity
+            ),
+        ));
+        lines.push((
+            "cornerRadii".to_owned(),
+            format!("{:?}", style.corner_radii),
+        ));
+        lines.push((
+            "borderWidths".to_owned(),
+            format!("{:?}", style.border_widths),
+        ));
+        lines.push((
+            "borderColors".to_owned(),
+            style
+                .border_colors
+                .iter()
+                .map(|color| hex_color(*color))
+                .collect::<Vec<_>>()
+                .join("  "),
+        ));
+        if !style.box_shadow.is_empty() {
+            lines.push((
+                "boxShadow".to_owned(),
+                style
+                    .box_shadow
+                    .iter()
+                    .map(|shadow| {
+                        format!(
+                            "{} {},{} blur {} spread {}{}",
+                            hex_color(shadow.color),
+                            shadow.x,
+                            shadow.y,
+                            shadow.blur,
+                            shadow.spread,
+                            if shadow.inset { " inset" } else { "" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            ));
+        }
+    }
+    if !detail.texts.is_empty() {
+        lines.push(("texts".to_owned(), detail.texts.join(" | ")));
+    }
+    if let Some(span) = &detail.span_style {
+        lines.push((
+            "span".to_owned(),
+            format!(
+                "color {}  size {:.1}  weight {}  italic={}  underline={}  lineThrough={}  family {}",
+                hex_color(span.color),
+                span.font_size,
+                span.font_weight,
+                span.italic,
+                span.underline,
+                span.line_through,
+                span.font_family.clone().unwrap_or_else(|| "system".to_owned())
+            ),
+        ));
+    }
+    if let Some(ax) = &detail.accessibility {
+        lines.push((
+            "accessibility".to_owned(),
+            format!(
+                "role {}  label {}  name {}  disabled={}  selected={}",
+                ax.role.clone().unwrap_or_else(|| "-".to_owned()),
+                ax.label.clone().unwrap_or_else(|| "-".to_owned()),
+                ax.name,
+                ax.disabled,
+                ax.selected
+            ),
+        ));
+    }
+    for err in &detail.errors {
+        lines.push(("读取失败".to_owned(), err.clone()));
+    }
+
+    view()
+        .flex_col()
+        .gap_2()
+        .children(lines.into_iter().map(|(key, value)| {
+            view()
+                .flex_col()
+                .gap_1()
+                .child(
+                    text(key)
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(text(value).text_size(px(12.0)))
+        }))
+}
+
+fn action_button(
+    label: impl IntoReactive<SharedString> + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .bg(move || theme().secondary)
+        .on_press(on_press)
+        .child(text(label).text_size(px(12.0)))
+}
+
+fn attach_session(model: Model, info: SessionInfo) {
+    model.busy.set(true);
+    model.status.set(format!("正在附着 :{} …", info.port));
+    spawn(async move {
+        let result = blocking({
+            let info = info.clone();
+            move || Session::connect(&info)
+        })
+        .await;
+        match result {
+            Ok(Ok(session)) => {
+                model.selected_session.set(Some(info.port));
+                if let Ok(mut slot) = model.session.lock() {
+                    *slot = Some(session);
+                }
+                refresh_tree(model.clone(), true).await;
+            }
+            Ok(Err(err)) => {
+                model.status.set(err);
+                model.busy.set(false);
+            }
+            Err(err) => {
+                model.status.set(err.to_string());
+                model.busy.set(false);
+            }
+        }
+    });
+}
+
+fn open_target(model: Model) {
+    model.busy.set(true);
+    model.status.set("正在打开可检查窗口…".to_owned());
+    spawn(async move {
+        let dir = model.target.get_untracked();
+        let result = blocking(move || open_inspectable(std::path::Path::new(&dir))).await;
+        match result {
+            Ok(Ok(hosted)) => {
+                let info = hosted.info.clone();
+                if let Ok(mut slot) = model.hosted.lock() {
+                    *slot = Some(hosted);
+                }
+                model.sessions.set(list_sessions());
+                attach_session(model, info);
+            }
+            Ok(Err(err)) => {
+                model.status.set(err);
+                model.busy.set(false);
+            }
+            Err(err) => {
+                model.status.set(err.to_string());
+                model.busy.set(false);
+            }
+        }
+    });
+}
+
+fn refresh_now(model: Model, announce: bool) {
+    spawn(async move {
+        refresh_tree(model, announce).await;
+    });
+}
+
+async fn refresh_tree(model: Model, announce: bool) {
+    if !session_connected(&model) {
+        if announce {
+            model.status.set("还没有附着到会话".to_owned());
+        }
+        model.busy.set(false);
+        return;
+    }
+    let session = model.session.clone();
+    let snapshot = blocking(move || {
+        let Ok(guard) = session.lock() else {
+            return Err("会话锁定失败".to_owned());
+        };
+        match guard.as_ref() {
+            Some(session) => session.snapshot(),
+            None => Err("还没有附着到会话".to_owned()),
+        }
+    })
+    .await;
+    match snapshot {
+        Ok(Ok(Snapshot { host, rows })) => {
+            let selected = model.selected_node.get_untracked();
+            model.host_name.set(host.clone());
+            model.rows.set(rows.clone());
+            if announce {
+                model
+                    .status
+                    .set(format!("已读取 {} 的 {} 个节点", host, rows.len()));
+            }
+            let keep = selected.filter(|id| rows.iter().any(|row| row.id == *id));
+            let next = keep.or_else(|| {
+                rows.iter()
+                    .find(|row| row.width > 0 && row.height > 0)
+                    .map(|row| row.id)
+            });
+            if let Some(id) = next {
+                if selected != Some(id) {
+                    model.selected_node.set(Some(id));
+                    load_detail(model.clone(), id).await;
+                } else {
+                    update_highlight(model.clone()).await;
+                }
+            } else {
+                model.selected_node.set(None);
+                apply_highlight(&model, None);
+            }
+        }
+        Ok(Err(err)) => {
+            if announce || model.live.get_untracked() {
+                model.status.set(err);
+            }
+        }
+        Err(err) => {
+            if announce {
+                model.status.set(err.to_string());
+            }
+        }
+    }
+    model.busy.set(false);
+}
+
+fn select_node(model: Model, id: u32) {
+    model.selected_node.set(Some(id));
+    model.detail.set(None);
+    spawn(async move {
+        load_detail(model, id).await;
+    });
+}
+
+async fn load_detail(model: Model, id: u32) {
+    let session = model.session.clone();
+    let detail = blocking(move || {
+        let Ok(guard) = session.lock() else {
+            return None;
+        };
+        guard.as_ref().map(|session| session.detail(id))
+    })
+    .await;
+    if model.selected_node.get_untracked() != Some(id) {
+        return;
+    }
+    if let Ok(Some(detail)) = detail {
+        model.detail.set(Some(detail));
+    }
+    update_highlight(model).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::attach::Session;
+    use crate::host::open_inspectable;
+
+    #[test]
+    fn reads_layout_tree_from_an_inspectable_host() {
+        let Some(root) = std::env::var_os("NSH_INSPECTOR_APP") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let hosted = open_inspectable(&root).expect("open inspectable app");
+        let log_path = root.join("target/nsh-inspector-host.log");
+        let session = Session::connect(&hosted.info).unwrap_or_else(|err| {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("attach: {err}\nhost log:\n{log}");
+        });
+        let snapshot = session.snapshot().unwrap_or_else(|err| {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("layout tree: {err}\nhost log:\n{log}");
+        });
+        assert!(
+            snapshot.rows.len() > 3,
+            "expected a populated tree, got {} nodes from {}",
+            snapshot.rows.len(),
+            snapshot.host
+        );
+        let id = snapshot
+            .rows
+            .iter()
+            .find(|row| row.width > 0 && row.height > 0)
+            .map(|row| row.id)
+            .expect("a visible node");
+        let detail = session.detail(id);
+        assert!(
+            detail.layout.is_some() && detail.view_style.is_some(),
+            "visible node view:{id} should report layout and style: {detail:?}"
+        );
+        let highlight = session
+            .highlight(id)
+            .unwrap_or_else(|err| panic!("highlight view:{id}: {err}"));
+        let highlight = highlight.expect("visible node should map onto the target window");
+        assert!(
+            highlight.rect.width >= 1.0 && highlight.rect.height >= 1.0,
+            "highlight for view:{id} should have a size: {highlight:?}"
+        );
+        assert!(
+            highlight.target.width >= 1.0 && highlight.target.height >= 1.0,
+            "target window for view:{id} should have a size: {highlight:?}"
+        );
+    }
+}
