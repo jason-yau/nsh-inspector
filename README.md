@@ -69,6 +69,12 @@ NSH_INSPECTOR_APP=/path/to/nsh-app cargo test -- --nocapture
 
 The second command opens an inspectable host for the given app and reads its control tree. Default tests do not depend on a sample app.
 
+## Release
+
+Push a `v*` tag whose version matches `Cargo.toml`, for example `v0.1.1`. The [publish workflow](.github/workflows/publish.yml) tests the crate and publishes it to crates.io.
+
+The crate is already on crates.io, so later releases use Trusted Publishing. On the crate's crates.io settings page, add a GitHub publisher for `jason-yau/nsh-inspector` and workflow `publish.yml`. Leave the environment empty.
+
 ## License
 
 Apache-2.0

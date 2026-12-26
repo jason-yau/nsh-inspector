@@ -69,6 +69,12 @@ NSH_INSPECTOR_APP=/path/to/nsh-app cargo test -- --nocapture
 
 后一条会为指定应用打开检查宿主，并读取控件树。默认测试不依赖任何示例应用。
 
+## 发布
+
+推送与 `Cargo.toml` 版本一致的 `v*` tag，例如 `v0.1.1`。[publish workflow](../.github/workflows/publish.yml) 会先测试，再发布到 crates.io。
+
+这个 crate 已经在 crates.io 上，后续版本走 Trusted Publishing。在 crate 的 crates.io 设置页添加 GitHub publisher：仓库 `jason-yau/nsh-inspector`，workflow `publish.yml`，environment 留空。
+
 ## 许可证
 
 Apache-2.0
