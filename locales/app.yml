@@ -51,9 +51,39 @@ properties:
   zh: "属性"
 
 pick_node:
-  en: "Select a node on the left to inspect layout, styles, and text."
-  zh-CN: "在左侧选一个节点，查看布局、样式和文本。"
-  zh: "在左侧选一个节点，查看布局、样式和文本。"
+  en: "Select a node on the left, or turn on Pick on target and click a control in the app."
+  zh-CN: "在左侧选一个节点，或打开「在目标上选取」后点击应用里的控件。"
+  zh: "在左侧选一个节点，或打开「在目标上选取」后点击应用里的控件。"
+
+pick_on_target:
+  en: "Pick on target"
+  zh-CN: "在目标上选取"
+  zh: "在目标上选取"
+
+stop_pick:
+  en: "Stop picking"
+  zh-CN: "停止选取"
+  zh: "停止选取"
+
+pick_hint:
+  en: "Move over the target window to preview a control, then click to select it."
+  zh-CN: "在目标窗口上移动鼠标可预览控件，点击即可选中。"
+  zh: "在目标窗口上移动鼠标可预览控件，点击即可选中。"
+
+pick_stopped:
+  en: "Pick on target is off."
+  zh-CN: "已停止在目标上选取。"
+  zh: "已停止在目标上选取。"
+
+pick_missed:
+  en: "No control under that click."
+  zh-CN: "这一点下面没有控件。"
+  zh: "这一点下面没有控件。"
+
+picked_node:
+  en: "Selected view:%{id} from the target window."
+  zh-CN: "已从目标窗口选中 view:%{id}。"
+  zh: "已从目标窗口选中 view:%{id}。"
 
 loading_style:
   en: "Reading this node's styles…"

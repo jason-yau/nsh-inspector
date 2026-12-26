@@ -224,6 +224,24 @@ impl Session {
         detail
     }
 
+    /// The target window's content area, used to place the pick overlay.
+    pub fn content_frame(&self) -> Result<Option<Highlight>, String> {
+        let Some(window) = self.target_window()? else {
+            return Ok(None);
+        };
+        if !window.visible {
+            return Ok(None);
+        }
+        let rect = window.content_bounds.screen_rect();
+        if rect.width < 1.0 || rect.height < 1.0 {
+            return Ok(None);
+        }
+        Ok(Some(Highlight {
+            rect,
+            target: window.bounds.screen_rect(),
+        }))
+    }
+
     /// Map the selected node's layout onto screen coordinates in the target window's content area.
     pub fn highlight(&self, id: u32) -> Result<Option<Highlight>, String> {
         let Some(window) = self.target_window()? else {
@@ -402,6 +420,89 @@ pub fn hex_color(color: u32) -> String {
     format!("#{color:08x}")
 }
 
+/// Deepest visible node under a point in the target window's content area.
+pub fn hit_test(rows: &[TreeRow], x: f32, y: f32) -> Option<u32> {
+    let visible = visible_hit_rects(rows);
+    rows.iter()
+        .zip(visible)
+        .rev()
+        .find_map(|(row, rect)| rect.filter(|rect| contains(*rect, x, y)).map(|_| row.id))
+}
+
+/// Visible, clip-aware frame of `id` in the target window's content area.
+pub fn visible_frame(rows: &[TreeRow], id: u32) -> Option<(f32, f32, f32, f32)> {
+    let visible = visible_hit_rects(rows);
+    rows.iter()
+        .zip(visible)
+        .find(|(row, _)| row.id == id)
+        .and_then(|(_, rect)| rect)
+}
+
+/// Ancestor ids of `id`, from the root down to its parent.
+pub fn ancestors(rows: &[TreeRow], id: u32) -> Vec<u32> {
+    let mut stack = Vec::new();
+    for row in rows {
+        stack.truncate(row.depth as usize);
+        if row.id == id {
+            return stack;
+        }
+        stack.push(row.id);
+    }
+    Vec::new()
+}
+
+fn visible_hit_rects(rows: &[TreeRow]) -> Vec<Option<(f32, f32, f32, f32)>> {
+    let mut clip_at_depth: Vec<Option<(f32, f32, f32, f32)>> = Vec::new();
+    let mut visible = Vec::with_capacity(rows.len());
+    for row in rows {
+        clip_at_depth.truncate(row.depth as usize);
+        let parent_clip = clip_at_depth.last().copied().flatten();
+        let frame = frame_of(row);
+        let shown = if row.hidden || row.width <= 0 || row.height <= 0 {
+            None
+        } else {
+            intersect(frame, parent_clip)
+        };
+        visible.push(shown);
+        let own_clip = if row.clips || row.scroll {
+            intersect(frame, parent_clip)
+        } else {
+            parent_clip
+        };
+        clip_at_depth.push(own_clip);
+    }
+    visible
+}
+
+fn frame_of(row: &TreeRow) -> (f32, f32, f32, f32) {
+    (
+        row.x as f32,
+        row.y as f32,
+        (row.x + row.width) as f32,
+        (row.y + row.height) as f32,
+    )
+}
+
+fn intersect(
+    frame: (f32, f32, f32, f32),
+    clip: Option<(f32, f32, f32, f32)>,
+) -> Option<(f32, f32, f32, f32)> {
+    let Some((cl, ct, cr, cb)) = clip else {
+        return Some(frame);
+    };
+    let rect = (
+        frame.0.max(cl),
+        frame.1.max(ct),
+        frame.2.min(cr),
+        frame.3.min(cb),
+    );
+    (rect.0 < rect.2 && rect.1 < rect.3).then_some(rect)
+}
+
+fn contains(rect: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+    x >= rect.0 && y >= rect.1 && x < rect.2 && y < rect.3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +538,58 @@ mod tests {
     #[test]
     fn cache_dir_ends_with_nsh() {
         assert!(cache_dir().ends_with("nsh"));
+    }
+
+    fn hit_row(
+        id: u32,
+        depth: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        clips: bool,
+    ) -> TreeRow {
+        TreeRow {
+            id,
+            depth,
+            kind: "view".to_owned(),
+            test_id: None,
+            x,
+            y,
+            width,
+            height,
+            hidden: false,
+            clipped: false,
+            clips,
+            scroll: false,
+            child_count: 0,
+        }
+    }
+
+    #[test]
+    fn hit_test_picks_the_deepest_visible_node() {
+        let rows = vec![
+            hit_row(1, 0, 0, 0, 100, 100, false),
+            hit_row(2, 1, 10, 10, 40, 40, false),
+            hit_row(3, 2, 12, 12, 10, 10, false),
+            hit_row(4, 1, 60, 10, 20, 20, false),
+        ];
+        assert_eq!(hit_test(&rows, 15.0, 15.0), Some(3));
+        assert_eq!(hit_test(&rows, 25.0, 25.0), Some(2));
+        assert_eq!(hit_test(&rows, 65.0, 15.0), Some(4));
+        assert_eq!(hit_test(&rows, 90.0, 90.0), Some(1));
+        assert_eq!(hit_test(&rows, 120.0, 10.0), None);
+        assert_eq!(ancestors(&rows, 3), vec![1, 2]);
+        assert_eq!(visible_frame(&rows, 3), Some((12.0, 12.0, 22.0, 22.0)));
+    }
+
+    #[test]
+    fn hit_test_ignores_points_clipped_by_an_ancestor() {
+        let rows = vec![
+            hit_row(1, 0, 0, 0, 50, 50, true),
+            hit_row(2, 1, 40, 40, 30, 30, false),
+        ];
+        assert_eq!(hit_test(&rows, 45.0, 45.0), Some(2));
+        assert_eq!(hit_test(&rows, 60.0, 60.0), None);
     }
 }

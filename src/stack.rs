@@ -1,4 +1,4 @@
-//! Stack the highlight immediately above the target window, on the target's Space.
+//! Stack the highlight and pick overlay immediately above the target window, on the target's Space.
 
 use crate::attach::Highlight;
 
@@ -24,22 +24,37 @@ pub fn follow(highlight: Highlight) -> Option<Highlight> {
 
 /// Restack a visible highlight immediately above the target window.
 pub fn restack(highlight: Highlight) {
+    restack_overlay(highlight, Overlay::Highlight);
+}
+
+/// Restack the pick overlay above the highlight, still immediately over the target.
+pub fn restack_picker(frame: Highlight) {
+    restack_overlay(frame, Overlay::Picker);
+}
+
+fn restack_overlay(frame: Highlight, overlay: Overlay) {
     #[cfg(target_os = "macos")]
     {
-        macos::restack(highlight);
+        macos::restack(frame, overlay);
     }
     #[cfg(target_os = "windows")]
     {
-        windows::restack(highlight);
+        windows::restack(frame, overlay);
     }
     #[cfg(target_os = "linux")]
     {
-        linux::restack(highlight);
+        linux::restack(frame, overlay);
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = highlight;
+        let _ = (frame, overlay);
     }
+}
+
+#[derive(Clone, Copy)]
+enum Overlay {
+    Highlight,
+    Picker,
 }
 
 /// Drop cached window ids after the highlight is closed.
@@ -88,7 +103,8 @@ mod macos {
 
     use crate::attach::{Highlight, ScreenRect};
 
-    static OVERLAY_ID: Mutex<Option<i32>> = Mutex::new(None);
+    static HIGHLIGHT_ID: Mutex<Option<i32>> = Mutex::new(None);
+    static PICKER_ID: Mutex<Option<i32>> = Mutex::new(None);
     static TARGET_ID: Mutex<Option<i32>> = Mutex::new(None);
 
     pub fn follow(highlight: Highlight) -> Option<Highlight> {
@@ -97,40 +113,50 @@ mod macos {
         Some(highlight.moved_to(target.bounds))
     }
 
-    pub fn restack(highlight: Highlight) {
+    pub fn restack(frame: Highlight, overlay: super::Overlay) {
         let Some(target_id) = target_id() else {
             return;
         };
-        sync_overlay(highlight, target_id);
+        sync_overlay(frame, overlay, target_id);
     }
 
     pub fn reset() {
-        set_overlay_id(None);
+        set_overlay_id(super::Overlay::Highlight, None);
+        set_overlay_id(super::Overlay::Picker, None);
         set_target_id(None);
     }
 
-    fn sync_overlay(highlight: Highlight, target_id: i32) {
+    fn sync_overlay(frame: Highlight, overlay: super::Overlay, target_id: i32) {
         if let Some(mtm) = MainThreadMarker::new() {
-            apply_overlay(mtm, highlight, target_id);
+            apply_overlay(mtm, frame, overlay, target_id);
             return;
         }
         dispatch2::DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
-                apply_overlay(mtm, highlight, target_id);
+                apply_overlay(mtm, frame, overlay, target_id);
             }
         });
     }
 
-    fn apply_overlay(mtm: MainThreadMarker, highlight: Highlight, target_id: i32) {
-        let Some(window) = overlay_window(mtm, highlight.rect) else {
+    fn apply_overlay(
+        mtm: MainThreadMarker,
+        frame: Highlight,
+        overlay: super::Overlay,
+        target_id: i32,
+    ) {
+        let Some(window) = overlay_window(mtm, frame.rect, overlay) else {
             return;
         };
-        set_overlay_id(Some(window.windowNumber() as i32));
+        set_overlay_id(overlay, Some(window.windowNumber() as i32));
         pin_to_current_space(&window);
         if window.level() != NSNormalWindowLevel {
             window.setLevel(NSNormalWindowLevel);
         }
-        window.orderWindow_relativeTo(NSWindowOrderingMode::Above, target_id as isize);
+        let relative = match overlay {
+            super::Overlay::Picker => overlay_id(super::Overlay::Highlight).unwrap_or(target_id),
+            super::Overlay::Highlight => target_id,
+        };
+        window.orderWindow_relativeTo(NSWindowOrderingMode::Above, relative as isize);
     }
 
     fn pin_to_current_space(window: &NSWindow) {
@@ -141,11 +167,12 @@ mod macos {
 
     fn overlay_window(
         mtm: MainThreadMarker,
-        highlight: ScreenRect,
+        bounds: ScreenRect,
+        overlay: super::Overlay,
     ) -> Option<objc2::rc::Retained<NSWindow>> {
         let app = NSApplication::sharedApplication(mtm);
         let windows = app.windows();
-        if let Some(id) = overlay_id() {
+        if let Some(id) = overlay_id(overlay) {
             for index in 0..windows.count() {
                 let window = windows.objectAtIndex(index);
                 if window.windowNumber() as i32 == id {
@@ -154,10 +181,15 @@ mod macos {
             }
         }
         let primary_height = primary_screen_height(mtm)?;
+        let other = overlay_id(other_overlay(overlay));
         for index in 0..windows.count() {
             let window = windows.objectAtIndex(index);
-            if same_bounds(cg_from_ns(window.frame(), primary_height), highlight) {
-                set_overlay_id(Some(window.windowNumber() as i32));
+            let id = window.windowNumber() as i32;
+            if other == Some(id) {
+                continue;
+            }
+            if same_bounds(cg_from_ns(window.frame(), primary_height), bounds) {
+                set_overlay_id(overlay, Some(id));
                 return Some(window);
             }
         }
@@ -279,16 +311,30 @@ mod macos {
         crate::stack::same_bounds(expected, actual)
     }
 
-    fn overlay_id() -> Option<i32> {
-        OVERLAY_ID.lock().ok().and_then(|id| *id)
+    fn overlay_id(overlay: super::Overlay) -> Option<i32> {
+        overlay_slot(overlay).lock().ok().and_then(|id| *id)
+    }
+
+    fn overlay_slot(overlay: super::Overlay) -> &'static Mutex<Option<i32>> {
+        match overlay {
+            super::Overlay::Highlight => &HIGHLIGHT_ID,
+            super::Overlay::Picker => &PICKER_ID,
+        }
+    }
+
+    fn other_overlay(overlay: super::Overlay) -> super::Overlay {
+        match overlay {
+            super::Overlay::Highlight => super::Overlay::Picker,
+            super::Overlay::Picker => super::Overlay::Highlight,
+        }
     }
 
     fn target_id() -> Option<i32> {
         TARGET_ID.lock().ok().and_then(|id| *id)
     }
 
-    fn set_overlay_id(id: Option<i32>) {
-        if let Ok(mut slot) = OVERLAY_ID.lock() {
+    fn set_overlay_id(overlay: super::Overlay, id: Option<i32>) {
+        if let Ok(mut slot) = overlay_slot(overlay).lock() {
             *slot = id;
         }
     }
@@ -317,7 +363,8 @@ mod windows {
 
     use crate::attach::{Highlight, ScreenRect};
 
-    static OVERLAY: Mutex<Option<isize>> = Mutex::new(None);
+    static HIGHLIGHT: Mutex<Option<isize>> = Mutex::new(None);
+    static PICKER: Mutex<Option<isize>> = Mutex::new(None);
     static TARGET: Mutex<Option<isize>> = Mutex::new(None);
 
     pub fn follow(highlight: Highlight) -> Option<Highlight> {
@@ -326,29 +373,36 @@ mod windows {
         Some(highlight.moved_to(target.bounds))
     }
 
-    pub fn restack(highlight: Highlight) {
+    pub fn restack(frame: Highlight, overlay: super::Overlay) {
         let Some(target) = target_hwnd() else {
             return;
         };
-        let Some(overlay) = overlay_hwnd(highlight.rect) else {
+        let Some(hwnd) = overlay_hwnd(frame.rect, overlay) else {
             return;
         };
         unsafe {
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            let _ = SetWindowPos(overlay, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-            let mut previous = GetWindow(target, GW_HWNDPREV);
-            if previous == overlay {
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            let anchor = match overlay {
+                super::Overlay::Picker => overlay_hwnd_cached(super::Overlay::Highlight)
+                    .filter(|highlight| !highlight.is_null())
+                    .unwrap_or(target),
+                super::Overlay::Highlight => target,
+            };
+            let mut previous = GetWindow(anchor, GW_HWNDPREV);
+            if previous == hwnd {
                 return;
             }
             if previous.is_null() {
                 previous = HWND_TOP;
             }
-            let _ = SetWindowPos(overlay, previous, 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, previous, 0, 0, 0, 0, flags);
         }
     }
 
     pub fn reset() {
-        set_overlay(None);
+        set_overlay(super::Overlay::Highlight, None);
+        set_overlay(super::Overlay::Picker, None);
         set_target(None);
     }
 
@@ -374,17 +428,20 @@ mod windows {
         })
     }
 
-    fn overlay_hwnd(highlight: ScreenRect) -> Option<HWND> {
-        if let Some(hwnd) = overlay_hwnd_cached() {
+    fn overlay_hwnd(bounds: ScreenRect, overlay: super::Overlay) -> Option<HWND> {
+        if let Some(hwnd) = overlay_hwnd_cached(overlay) {
             if window_bounds(hwnd).is_some() {
                 return Some(hwnd);
             }
         }
         let our_pid = std::process::id();
+        let other = overlay_hwnd_cached(other_overlay(overlay));
         let found = on_screen_windows().into_iter().find(|window| {
-            window.pid == our_pid && crate::stack::same_bounds(window.bounds, highlight)
+            window.pid == our_pid
+                && other != Some(window.hwnd)
+                && crate::stack::same_bounds(window.bounds, bounds)
         })?;
-        set_overlay(Some(found.hwnd as isize));
+        set_overlay(overlay, Some(found.hwnd as isize));
         Some(found.hwnd)
     }
 
@@ -456,16 +513,34 @@ mod windows {
         ok >= 0 && cloaked != 0
     }
 
-    fn overlay_hwnd_cached() -> Option<HWND> {
-        OVERLAY.lock().ok().and_then(|id| *id).map(|id| id as HWND)
+    fn overlay_hwnd_cached(overlay: super::Overlay) -> Option<HWND> {
+        overlay_slot(overlay)
+            .lock()
+            .ok()
+            .and_then(|id| *id)
+            .map(|id| id as HWND)
+    }
+
+    fn overlay_slot(overlay: super::Overlay) -> &'static Mutex<Option<isize>> {
+        match overlay {
+            super::Overlay::Highlight => &HIGHLIGHT,
+            super::Overlay::Picker => &PICKER,
+        }
+    }
+
+    fn other_overlay(overlay: super::Overlay) -> super::Overlay {
+        match overlay {
+            super::Overlay::Highlight => super::Overlay::Picker,
+            super::Overlay::Picker => super::Overlay::Highlight,
+        }
     }
 
     fn target_hwnd() -> Option<HWND> {
         TARGET.lock().ok().and_then(|id| *id).map(|id| id as HWND)
     }
 
-    fn set_overlay(hwnd: Option<isize>) {
-        if let Ok(mut slot) = OVERLAY.lock() {
+    fn set_overlay(overlay: super::Overlay, hwnd: Option<isize>) {
+        if let Ok(mut slot) = overlay_slot(overlay).lock() {
             *slot = hwnd;
         }
     }
@@ -487,7 +562,8 @@ mod linux {
 
     use crate::attach::{Highlight, ScreenRect};
 
-    static OVERLAY: Mutex<Option<u32>> = Mutex::new(None);
+    static HIGHLIGHT: Mutex<Option<u32>> = Mutex::new(None);
+    static PICKER: Mutex<Option<u32>> = Mutex::new(None);
     static TARGET: Mutex<Option<u32>> = Mutex::new(None);
 
     pub fn follow(highlight: Highlight) -> Option<Highlight> {
@@ -504,28 +580,33 @@ mod linux {
         })
     }
 
-    pub fn restack(highlight: Highlight) {
+    pub fn restack(frame: Highlight, overlay: super::Overlay) {
         let Some(target) = target_id() else {
             return;
         };
-        let Some(overlay) = overlay_window(highlight) else {
+        let Some(window) = overlay_window(frame, overlay) else {
             return;
         };
         let Ok((conn, _)) = RustConnection::connect(None) else {
             return;
         };
+        let sibling = match overlay {
+            super::Overlay::Picker => overlay_id(super::Overlay::Highlight).unwrap_or(target),
+            super::Overlay::Highlight => target,
+        };
         let _ = conn.configure_window(
-            overlay,
+            window,
             &ConfigureWindowAux::new()
-                .sibling(target)
+                .sibling(sibling)
                 .stack_mode(StackMode::ABOVE),
         );
         let _ = conn.flush();
-        set_overlay(Some(overlay));
+        set_overlay(overlay, Some(window));
     }
 
     pub fn reset() {
-        set_overlay(None);
+        set_overlay(super::Overlay::Highlight, None);
+        set_overlay(super::Overlay::Picker, None);
         set_target(None);
     }
 
@@ -555,16 +636,19 @@ mod linux {
         Some(window)
     }
 
-    fn overlay_window(highlight: Highlight) -> Option<Window> {
-        if let Some(id) = overlay_id() {
+    fn overlay_window(frame: Highlight, overlay: super::Overlay) -> Option<Window> {
+        if let Some(id) = overlay_id(overlay) {
             return Some(id);
         }
         let our_pid = std::process::id();
+        let other = overlay_id(other_overlay(overlay));
         let windows = on_screen_windows()?;
         let window = windows.iter().rev().find(|window| {
-            window.pid == our_pid && crate::stack::same_size(window.bounds, highlight.rect)
+            window.pid == our_pid
+                && other != Some(window.id)
+                && crate::stack::same_size(window.bounds, frame.rect)
         })?;
-        set_overlay(Some(window.id));
+        set_overlay(overlay, Some(window.id));
         Some(window.id)
     }
 
@@ -629,16 +713,30 @@ mod linux {
         Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom)
     }
 
-    fn overlay_id() -> Option<u32> {
-        OVERLAY.lock().ok().and_then(|id| *id)
+    fn overlay_id(overlay: super::Overlay) -> Option<u32> {
+        overlay_slot(overlay).lock().ok().and_then(|id| *id)
+    }
+
+    fn overlay_slot(overlay: super::Overlay) -> &'static Mutex<Option<u32>> {
+        match overlay {
+            super::Overlay::Highlight => &HIGHLIGHT,
+            super::Overlay::Picker => &PICKER,
+        }
+    }
+
+    fn other_overlay(overlay: super::Overlay) -> super::Overlay {
+        match overlay {
+            super::Overlay::Highlight => super::Overlay::Picker,
+            super::Overlay::Picker => super::Overlay::Highlight,
+        }
     }
 
     fn target_id() -> Option<u32> {
         TARGET.lock().ok().and_then(|id| *id)
     }
 
-    fn set_overlay(id: Option<u32>) {
-        if let Ok(mut slot) = OVERLAY.lock() {
+    fn set_overlay(overlay: super::Overlay, id: Option<u32>) {
+        if let Ok(mut slot) = overlay_slot(overlay).lock() {
             *slot = id;
         }
     }

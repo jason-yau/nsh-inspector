@@ -16,13 +16,15 @@ use std::{
 };
 
 use nsh_base::{button, input, theme};
-use nsh_core::desktop::{WindowAttributes, WindowFrame, WindowKind, WindowPosition, Workspaces};
+use nsh_core::desktop::{
+    WindowAttributes, WindowFrame, WindowKind, WindowPointerEvents, WindowPosition, Workspaces,
+};
 use nsh_core::element::desktop::{WindowRef, open_window, window as app_window};
 use nsh_core::prelude::*;
 
 use crate::attach::{
-    Highlight, NodeDetail, Session, SessionInfo, Snapshot, TreeRow, hex_color, list_sessions,
-    session_label,
+    Highlight, NodeDetail, ScreenRect, Session, SessionInfo, Snapshot, TreeRow, ancestors,
+    hex_color, hit_test, list_sessions, session_label, visible_frame,
 };
 use crate::host::{default_target, open_inspectable};
 
@@ -44,12 +46,20 @@ struct Model {
     detail: Signal<Option<NodeDetail>>,
     live: Signal<bool>,
     busy: Signal<bool>,
+    picking: Signal<bool>,
+    hovered: Rc<RefCell<Option<u32>>>,
     session: Arc<Mutex<Option<Session>>>,
     hosted: Arc<Mutex<Option<host::Hosted>>>,
     highlight: Rc<RefCell<Option<WindowRef>>>,
     highlight_geom: Rc<RefCell<Option<Highlight>>>,
     highlight_shown: Rc<RefCell<bool>>,
+    picker: Rc<RefCell<Option<WindowRef>>>,
+    picker_geom: Rc<RefCell<Option<Highlight>>>,
+    picker_shown: Rc<RefCell<bool>>,
+    tree_scroll: ElementRef,
 }
+
+const TREE_ROW_HEIGHT: f32 = 20.0;
 
 impl Model {
     fn new() -> Self {
@@ -65,11 +75,17 @@ impl Model {
             detail: signal(None),
             live: signal(true),
             busy: signal(false),
+            picking: signal(false),
+            hovered: Rc::new(RefCell::new(None)),
             session: Arc::new(Mutex::new(None)),
             hosted: Arc::new(Mutex::new(None)),
             highlight: Rc::new(RefCell::new(None)),
             highlight_geom: Rc::new(RefCell::new(None)),
             highlight_shown: Rc::new(RefCell::new(false)),
+            picker: Rc::new(RefCell::new(None)),
+            picker_geom: Rc::new(RefCell::new(None)),
+            picker_shown: Rc::new(RefCell::new(false)),
+            tree_scroll: element_ref(),
         }
     }
 }
@@ -79,6 +95,7 @@ pub fn App() -> impl IntoElement {
     let model = Model::new();
     start_live_refresh(model.clone());
     start_highlight(model.clone());
+    start_picker(model.clone());
     let content = {
         let model = model.clone();
         move || inspector(model.clone())
@@ -103,6 +120,18 @@ fn start_highlight(model: Model) {
             let _ = blocking(|| thread::sleep(Duration::from_millis(120))).await;
             if !model.busy.get_untracked() {
                 follow_highlight(model.clone());
+                follow_picker(model.clone());
+            }
+        }
+    });
+}
+
+fn start_picker(model: Model) {
+    spawn(async move {
+        loop {
+            let _ = blocking(|| thread::sleep(Duration::from_millis(120))).await;
+            if model.picking.get_untracked() && !model.busy.get_untracked() {
+                update_picker(model.clone()).await;
             }
         }
     });
@@ -195,7 +224,249 @@ fn follow_highlight(model: Model) {
     apply_highlight(&model, Some(highlight));
 }
 
+fn picker_view(model: Model) -> impl IntoElement {
+    view()
+        .flex_1()
+        .cursor_pointer()
+        .bg(rgba(0x2563eb14))
+        .on_mouse_move({
+            let model = model.clone();
+            move |event: &MouseEvent| {
+                hover_at(model.clone(), event.position.x.0, event.position.y.0);
+            }
+        })
+        .on_mouse_leave({
+            let model = model.clone();
+            move |_: &MouseEvent| clear_hover(model.clone())
+        })
+        .on_press({
+            let model = model.clone();
+            move |event: &PressEvent| {
+                pick_at(model.clone(), event.position.x.0, event.position.y.0);
+            }
+        })
+}
+
+fn apply_picker(model: &Model, frame: Option<Highlight>) {
+    let Some(frame) = frame else {
+        hide_picker(model);
+        return;
+    };
+    *model.picker_geom.borrow_mut() = Some(frame);
+    let Some(moved) = stack::follow(frame) else {
+        hide_picker(model);
+        return;
+    };
+    let rect = moved.rect;
+    let window_frame = WindowFrame {
+        x: Some(px(rect.x)),
+        y: Some(px(rect.y)),
+        width: Some(px(rect.width.max(1.0))),
+        height: Some(px(rect.height.max(1.0))),
+        animated: Some(false),
+    };
+    if let Some(window) = model.picker.borrow().clone() {
+        window.set_bounds(window_frame);
+        present_picker(model, &window);
+        stack::restack_picker(moved);
+        return;
+    }
+    let opened = open_window(
+        app_window()
+            .id("picker")
+            .kind(WindowKind::Overlay)
+            .attributes({
+                let mut attributes = WindowAttributes::default();
+                attributes.workspaces = Some(Workspaces::Current);
+                attributes.pointer_events = Some(WindowPointerEvents::Auto);
+                attributes
+            })
+            .default_position(WindowPosition::At(point(px(rect.x), px(rect.y))))
+            .default_size(size(px(rect.width.max(1.0)), px(rect.height.max(1.0))))
+            .content({
+                let model = model.clone();
+                move || picker_view(model.clone())
+            }),
+    );
+    if let Some(window) = opened {
+        window.set_bounds(window_frame);
+        present_picker(model, &window);
+        stack::restack_picker(moved);
+        *model.picker.borrow_mut() = Some(window);
+    }
+}
+
+fn hide_picker(model: &Model) {
+    if let Some(window) = model.picker.borrow().clone() {
+        window.hide();
+    }
+    *model.picker_shown.borrow_mut() = false;
+    *model.hovered.borrow_mut() = None;
+}
+
+fn present_picker(model: &Model, window: &WindowRef) {
+    let state = window.state();
+    if state.as_ref().is_some_and(|state| state.visible) {
+        *model.picker_shown.borrow_mut() = true;
+        return;
+    }
+    let hidden = state.as_ref().is_some_and(|state| !state.visible);
+    if hidden || !*model.picker_shown.borrow() {
+        window.show();
+        *model.picker_shown.borrow_mut() = true;
+    }
+}
+
+fn follow_picker(model: Model) {
+    if !model.picking.get_untracked() {
+        return;
+    }
+    let Some(frame) = *model.picker_geom.borrow() else {
+        return;
+    };
+    apply_picker(&model, Some(frame));
+}
+
+async fn update_picker(model: Model) {
+    if !model.picking.get_untracked() || !session_connected(&model) {
+        hide_picker(&model);
+        return;
+    }
+    let session = model.session.clone();
+    let frame = blocking(move || {
+        let Ok(guard) = session.lock() else {
+            return Ok(None);
+        };
+        match guard.as_ref() {
+            Some(session) => session.content_frame(),
+            None => Ok(None),
+        }
+    })
+    .await;
+    if !model.picking.get_untracked() {
+        // pick_at hides the overlay after the click finishes.
+        return;
+    }
+    match frame {
+        Ok(Ok(frame)) => apply_picker(&model, frame),
+        _ => hide_picker(&model),
+    }
+}
+
+fn hover_at(model: Model, x: f32, y: f32) {
+    if !model.picking.get_untracked() {
+        return;
+    }
+    let id = hit_test(&model.rows.get_untracked(), x, y);
+    if *model.hovered.borrow() == id {
+        return;
+    }
+    *model.hovered.borrow_mut() = id;
+    if id.is_some() {
+        show_hover_highlight(&model);
+    } else {
+        spawn(async move {
+            update_highlight(model).await;
+        });
+    }
+}
+
+fn clear_hover(model: Model) {
+    if model.hovered.borrow().is_none() {
+        return;
+    }
+    *model.hovered.borrow_mut() = None;
+    spawn(async move {
+        update_highlight(model).await;
+    });
+}
+
+fn show_hover_highlight(model: &Model) {
+    let Some(id) = *model.hovered.borrow() else {
+        return;
+    };
+    if let Some(highlight) = hover_highlight(model, id) {
+        apply_highlight(model, Some(highlight));
+    }
+}
+
+fn hover_highlight(model: &Model, id: u32) -> Option<Highlight> {
+    let frame = (*model.picker_geom.borrow())?;
+    let (x, y, right, bottom) = visible_frame(&model.rows.get_untracked(), id)?;
+    let width = right - x;
+    let height = bottom - y;
+    if width < 1.0 || height < 1.0 {
+        return None;
+    }
+    Some(Highlight {
+        rect: ScreenRect {
+            x: frame.rect.x + x,
+            y: frame.rect.y + y,
+            width,
+            height,
+        },
+        target: frame.target,
+    })
+}
+
+fn pick_at(model: Model, x: f32, y: f32) {
+    let rows = model.rows.get_untracked();
+    let Some(id) = hit_test(&rows, x, y) else {
+        model.status.set(i18n::encode("pick_missed", &[]));
+        return;
+    };
+    model.collapsed.update(|collapsed| {
+        for ancestor in ancestors(&rows, id) {
+            collapsed.remove(&ancestor);
+        }
+    });
+    *model.hovered.borrow_mut() = None;
+    model.picking.set(false);
+    // Keep the overlay up until the click finishes so the target does not
+    // receive the same press.
+    let hide = model.clone();
+    spawn(async move {
+        let _ = blocking(|| thread::sleep(Duration::from_millis(80))).await;
+        hide_picker(&hide);
+    });
+    model
+        .status
+        .set(i18n::encode("picked_node", &[("id", id.to_string())]));
+    let reveal = model.clone();
+    select_node(model, id);
+    reveal_tree_selection(reveal, id);
+}
+
+fn toggle_picking(model: Model) {
+    if !session_connected(&model) {
+        model.status.set(i18n::encode("not_attached", &[]));
+        return;
+    }
+    let picking = !model.picking.get_untracked();
+    model.picking.set(picking);
+    if picking {
+        model.status.set(i18n::encode("pick_hint", &[]));
+        spawn(async move {
+            update_picker(model).await;
+        });
+    } else {
+        hide_picker(&model);
+        model.status.set(i18n::encode("pick_stopped", &[]));
+        spawn(async move {
+            update_highlight(model).await;
+        });
+    }
+}
+
 async fn update_highlight(model: Model) {
+    if model.picking.get_untracked()
+        && let Some(id) = *model.hovered.borrow()
+    {
+        if let Some(highlight) = hover_highlight(&model, id) {
+            apply_highlight(&model, Some(highlight));
+            return;
+        }
+    }
     let Some(id) = model.selected_node.get_untracked() else {
         apply_highlight(&model, None);
         return;
@@ -299,6 +570,19 @@ fn toolbar(model: Model) -> impl IntoElement {
                         move || model.live.update(|live| *live = !*live)
                     },
                 ))
+                .child(action_button(
+                    move || {
+                        if model.picking.get() {
+                            nsh_core::t!("stop_pick")
+                        } else {
+                            nsh_core::t!("pick_on_target")
+                        }
+                    },
+                    {
+                        let model = model.clone();
+                        move || toggle_picking(model.clone())
+                    },
+                ))
                 .child(language_switch()),
         )
         .child(
@@ -386,14 +670,19 @@ fn tree_pane(model: Model) -> impl IntoElement {
                     .text_color(move || theme().muted_foreground),
             ),
         )
-        .child(scroll().flex_1().child(view().flex_col().child(each(
-            move || visible_rows(&model.rows.get(), &model.collapsed.get()),
-            |row: &TreeRow| row.id,
-            {
-                let model = model.clone();
-                move |row, _| tree_row(model.clone(), row)
-            },
-        ))))
+        .child(
+            scroll()
+                .flex_1()
+                .element_ref(&model.tree_scroll)
+                .child(view().flex_col().child(each(
+                    move || visible_rows(&model.rows.get(), &model.collapsed.get()),
+                    |row: &TreeRow| row.id,
+                    {
+                        let model = model.clone();
+                        move |row, _| tree_row(model.clone(), row)
+                    },
+                ))),
+        )
 }
 
 fn visible_rows(rows: &[TreeRow], collapsed: &HashSet<u32>) -> Vec<TreeRow> {
@@ -420,7 +709,7 @@ fn tree_row(model: Model, row: ReadSignal<TreeRow>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
-        .h(px(20.0))
+        .h(px(TREE_ROW_HEIGHT))
         .pl(move || px(6.0 + row.get().depth as f32 * 12.0))
         .pr_2()
         .bg({
@@ -441,7 +730,7 @@ fn tree_row(model: Model, row: ReadSignal<TreeRow>) -> impl IntoElement {
         .child(
             view()
                 .w(px(18.0))
-                .h(px(20.0))
+                .h(px(TREE_ROW_HEIGHT))
                 .items_center()
                 .justify_center()
                 .when(folder, {
@@ -810,6 +1099,7 @@ async fn refresh_tree(model: Model, announce: bool) {
         if announce {
             model.status.set(i18n::encode("not_attached", &[]));
         }
+        hide_picker(&model);
         model.busy.set(false);
         return;
     }
@@ -867,6 +1157,52 @@ async fn refresh_tree(model: Model, announce: bool) {
     model.busy.set(false);
 }
 
+fn tree_reveal_offset(index: usize, count: usize, viewport: f32) -> f32 {
+    let item_top = index as f32 * TREE_ROW_HEIGHT;
+    let content = count as f32 * TREE_ROW_HEIGHT;
+    let centered = item_top - (viewport - TREE_ROW_HEIGHT) / 2.0;
+    let max_offset = (content - viewport).max(0.0);
+    centered.clamp(0.0, max_offset)
+}
+
+fn reveal_tree_selection(model: Model, id: u32) {
+    spawn(async move {
+        let mut last = None;
+        // Keep adjusting briefly: expanding ancestors or a refresh can
+        // change the selected row's place in the tree.
+        for _ in 0..70 {
+            let _ = blocking(|| thread::sleep(Duration::from_millis(16))).await;
+            if model.selected_node.get_untracked() != Some(id) {
+                return;
+            }
+            let Some(measurement) = model.tree_scroll.measure().await else {
+                continue;
+            };
+            let viewport = measurement.frame.size.height.0;
+            if viewport < TREE_ROW_HEIGHT {
+                continue;
+            }
+            let rows = visible_rows(
+                &model.rows.get_untracked(),
+                &model.collapsed.get_untracked(),
+            );
+            let Some(index) = rows.iter().position(|row| row.id == id) else {
+                continue;
+            };
+            let stamp = (index, rows.len(), viewport.round() as i32);
+            if last == Some(stamp) {
+                continue;
+            }
+            let animate = last.is_none();
+            last = Some(stamp);
+            let offset = tree_reveal_offset(index, rows.len(), viewport);
+            model
+                .tree_scroll
+                .scroll_to(point(px(0.0), px(offset)), animate);
+        }
+    });
+}
+
 fn select_node(model: Model, id: u32) {
     model.selected_node.set(Some(id));
     model.detail.set(None);
@@ -900,7 +1236,7 @@ mod tests {
     use crate::attach::{Session, TreeRow};
     use crate::host::open_inspectable;
 
-    use super::visible_rows;
+    use super::{TREE_ROW_HEIGHT, tree_reveal_offset, visible_rows};
 
     fn row(id: u32, depth: u32, child_count: usize) -> TreeRow {
         TreeRow {
@@ -942,6 +1278,18 @@ mod tests {
             .map(|row| row.id)
             .collect();
         assert_eq!(visible, vec![1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn picked_tree_row_centers_or_stays_visible() {
+        let viewport = TREE_ROW_HEIGHT * 10.0;
+        assert_eq!(tree_reveal_offset(20, 40, viewport), TREE_ROW_HEIGHT * 15.5);
+        assert_eq!(tree_reveal_offset(1, 40, viewport), 0.0);
+        assert_eq!(
+            tree_reveal_offset(39, 40, viewport),
+            TREE_ROW_HEIGHT * 40.0 - viewport
+        );
+        assert_eq!(tree_reveal_offset(3, 6, viewport), 0.0);
     }
 
     #[test]

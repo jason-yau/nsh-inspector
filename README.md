@@ -50,7 +50,7 @@ A direct launch declares the overlay window capability used to draw the selectio
 1. Start `nsh-inspector`. Use **English** or **中文** in the toolbar to switch the inspector language.
 2. If the target is already running under `nsh run`, click **Refresh sessions**, then click that session to attach.
 3. If the target is a Rust app, enter the app directory (the one that contains `nsh.json`) and click **Open inspectable window**. The app needs one successful `nsh run` first so `.nsh/rust` exists.
-4. Select a node on the left. The right pane shows its properties; a desktop session also highlights that node on the target window.
+4. Select a node on the left, or click **Pick on target**, move over the target window to preview a control, then click to select it. Picking ends after that click. The right pane shows its properties; a desktop session also highlights that node on the target window.
 
 Attach tokens come from `dev-sessions/*.attach` in the NSH cache directory:
 
