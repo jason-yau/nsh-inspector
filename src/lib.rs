@@ -8,6 +8,7 @@ mod stack;
 
 use std::{
     cell::RefCell,
+    collections::HashSet,
     rc::Rc,
     sync::{Arc, Mutex},
     thread,
@@ -38,6 +39,7 @@ struct Model {
     status: Signal<String>,
     host_name: Signal<String>,
     rows: Signal<Vec<TreeRow>>,
+    collapsed: Signal<HashSet<u32>>,
     selected_node: Signal<Option<u32>>,
     detail: Signal<Option<NodeDetail>>,
     live: Signal<bool>,
@@ -58,6 +60,7 @@ impl Model {
             status: signal(i18n::encode("status.idle", &[])),
             host_name: signal(String::new()),
             rows: signal(Vec::new()),
+            collapsed: signal(HashSet::new()),
             selected_node: signal(None),
             detail: signal(None),
             live: signal(true),
@@ -384,7 +387,7 @@ fn tree_pane(model: Model) -> impl IntoElement {
             ),
         )
         .child(scroll().flex_1().child(view().flex_col().child(each(
-            move || model.rows.get(),
+            move || visible_rows(&model.rows.get(), &model.collapsed.get()),
             |row: &TreeRow| row.id,
             {
                 let model = model.clone();
@@ -393,13 +396,32 @@ fn tree_pane(model: Model) -> impl IntoElement {
         ))))
 }
 
+fn visible_rows(rows: &[TreeRow], collapsed: &HashSet<u32>) -> Vec<TreeRow> {
+    let mut visible = Vec::new();
+    let mut hide_below = None;
+    for row in rows {
+        if let Some(depth) = hide_below {
+            if row.depth > depth {
+                continue;
+            }
+            hide_below = None;
+        }
+        visible.push(row.clone());
+        if row.child_count > 0 && collapsed.contains(&row.id) {
+            hide_below = Some(row.depth);
+        }
+    }
+    visible
+}
+
 fn tree_row(model: Model, row: ReadSignal<TreeRow>) -> impl IntoElement {
     let id = row.get_untracked().id;
+    let folder = row.get_untracked().child_count > 0;
     view()
         .flex_row()
         .items_center()
-        .h(px(28.0))
-        .pl(move || px(10.0 + row.get().depth as f32 * 14.0))
+        .h(px(20.0))
+        .pl(move || px(6.0 + row.get().depth as f32 * 12.0))
         .pr_2()
         .bg({
             let model = model.clone();
@@ -417,6 +439,31 @@ fn tree_row(model: Model, row: ReadSignal<TreeRow>) -> impl IntoElement {
             move || select_node(model.clone(), id)
         })
         .child(
+            view()
+                .w(px(18.0))
+                .h(px(20.0))
+                .items_center()
+                .justify_center()
+                .when(folder, {
+                    let model = model.clone();
+                    move |el| {
+                        let model_for_press = model.clone();
+                        el.on_press(move || toggle_collapsed(model_for_press.clone(), id))
+                            .child(
+                                text(move || {
+                                    if model.collapsed.get().contains(&id) {
+                                        "▸"
+                                    } else {
+                                        "▾"
+                                    }
+                                })
+                                .text_size(px(14.0))
+                                .text_color(move || theme().muted_foreground),
+                            )
+                    }
+                }),
+        )
+        .child(
             text(move || {
                 let row = row.get();
                 match &row.test_id {
@@ -425,7 +472,7 @@ fn tree_row(model: Model, row: ReadSignal<TreeRow>) -> impl IntoElement {
                 }
             })
             .flex_1()
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .font_weight(if row.get_untracked().test_id.is_some() {
                 FontWeight::SEMIBOLD
             } else {
@@ -445,9 +492,17 @@ fn tree_row(model: Model, row: ReadSignal<TreeRow>) -> impl IntoElement {
                     if row.clipped { "  clipped" } else { "" },
                 )
             })
-            .text_size(px(11.0))
+            .text_size(px(10.0))
             .text_color(move || theme().muted_foreground),
         )
+}
+
+fn toggle_collapsed(model: Model, id: u32) {
+    model.collapsed.update(|collapsed| {
+        if !collapsed.remove(&id) {
+            collapsed.insert(id);
+        }
+    });
 }
 
 fn detail_pane(model: Model) -> impl IntoElement {
@@ -699,6 +754,7 @@ fn attach_session(model: Model, info: SessionInfo) {
         match result {
             Ok(Ok(session)) => {
                 model.selected_session.set(Some(info.port));
+                model.collapsed.set(HashSet::new());
                 if let Ok(mut slot) = model.session.lock() {
                     *slot = Some(session);
                 }
@@ -839,8 +895,54 @@ async fn load_detail(model: Model, id: u32) {
 
 #[cfg(test)]
 mod tests {
-    use crate::attach::Session;
+    use std::collections::HashSet;
+
+    use crate::attach::{Session, TreeRow};
     use crate::host::open_inspectable;
+
+    use super::visible_rows;
+
+    fn row(id: u32, depth: u32, child_count: usize) -> TreeRow {
+        TreeRow {
+            id,
+            depth,
+            kind: "view".to_owned(),
+            test_id: None,
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+            hidden: false,
+            clipped: false,
+            clips: false,
+            scroll: false,
+            child_count,
+        }
+    }
+
+    #[test]
+    fn collapsed_nodes_hide_their_descendants() {
+        let rows = vec![
+            row(1, 0, 2),
+            row(2, 1, 1),
+            row(3, 2, 0),
+            row(4, 1, 0),
+            row(5, 0, 0),
+        ];
+        let collapsed = HashSet::from([1]);
+        let visible: Vec<u32> = visible_rows(&rows, &collapsed)
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(visible, vec![1, 5]);
+
+        let collapsed = HashSet::from([2]);
+        let visible: Vec<u32> = visible_rows(&rows, &collapsed)
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(visible, vec![1, 2, 4, 5]);
+    }
 
     #[test]
     fn reads_layout_tree_from_an_inspectable_host() {
